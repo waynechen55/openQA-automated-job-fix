@@ -1,0 +1,1319 @@
+import os
+import json
+import logging
+import re
+import subprocess
+import asyncio
+from typing import List, Dict, Any
+
+import google.auth
+from google.auth.exceptions import DefaultCredentialsError
+
+# MCP imports
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+# We will use Google Gemini via langchain-google-genai as the default LLM
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.prebuilt import create_react_agent
+from langchain_core.tools import tool
+from langchain_core.messages import SystemMessage
+
+logger = logging.getLogger(__name__)
+
+
+class FixerAgent:
+    def __init__(
+        self,
+        sanitizer,
+        fetcher,
+        model_name="gemini-3.1-pro-preview",
+        mcp_config_path=None,
+    ):
+        self.sanitizer = sanitizer
+        self.fetcher = fetcher
+        self.model_name = model_name
+        self.memory_file = os.path.expanduser("~/.openqa-fixer/lessons_learned.json")
+        self.past_lessons = []
+
+        self._load_memory()
+        self._initialize_llm()
+        self._load_mcp_servers(mcp_config_path)
+
+    def _load_memory(self):
+        """Loads past lessons from the local memory file."""
+        logger.debug(f"Loading past memory from {self.memory_file}...")
+        if os.path.exists(self.memory_file):
+            try:
+                with open(self.memory_file, "r") as f:
+                    self.past_lessons = json.load(f)
+            except json.JSONDecodeError:
+                logger.warning(
+                    f"Could not parse {self.memory_file}. Starting with empty memory."
+                )
+                self.past_lessons = []
+        else:
+            self.past_lessons = []
+
+    def _save_memory(self, new_lesson: str):
+        """Appends a new lesson to the persistent memory file."""
+        self.past_lessons.append(new_lesson)
+        try:
+            with open(self.memory_file, "w") as f:
+                json.dump(self.past_lessons, f, indent=4)
+        except Exception as e:
+            logger.error(f"Failed to save memory: {e}")
+
+    def _resolve_repo_dir(self, repo_or_dir: str = "") -> str:
+        """Helper to resolve or shallow-clone a repository directory."""
+        clean_repo = (repo_or_dir or getattr(self, "_default_repo", None) or "").strip()
+        cache_base = getattr(
+            self.fetcher, "cache_dir", os.path.expanduser("~/.openqa-fixer/cache")
+        )
+
+        if not clean_repo:
+            repos_dir = os.path.join(cache_base, "repos")
+            if os.path.exists(repos_dir) and os.listdir(repos_dir):
+                return os.path.join(repos_dir, os.listdir(repos_dir)[0])
+            return os.getcwd()
+
+        if (
+            clean_repo.startswith("http://")
+            or clean_repo.startswith("https://")
+            or clean_repo.startswith("git@")
+        ):
+            # The agent might accidentally pass a GitHub web URL instead of a clone URL
+            clean_repo = re.sub(r"/(tree|blob)/.*$", "", clean_repo)
+            repo_name = clean_repo.rstrip("/").split("/")[-1].replace(".git", "")
+            local_clone = os.path.join(cache_base, "repos", repo_name)
+
+            # File locking to prevent concurrent tool calls from wiping/cloning over each other
+            import fcntl
+            import time
+
+            lock_file = f"{local_clone}.lock"
+            os.makedirs(os.path.dirname(local_clone), exist_ok=True)
+
+            with open(lock_file, "w") as lf:
+                try:
+                    # Wait up to 300s to acquire the lock (in case another thread is cloning)
+                    # We use an active wait loop for fcntl since it doesn't have a native timeout parameter
+                    lock_acquired = False
+                    for _ in range(60):
+                        try:
+                            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            lock_acquired = True
+                            break
+                        except BlockingIOError:
+                            time.sleep(5)
+
+                    if not lock_acquired:
+                        logger.error(
+                            f"Timeout waiting for lock on {local_clone}. Another process might be stuck cloning."
+                        )
+                        raise Exception("Timeout waiting for git clone lock.")
+
+                    # Verify if it's a valid, populated clone
+                    is_valid_clone = False
+                    if os.path.isdir(local_clone):
+                        contents = os.listdir(local_clone)
+                        if len(contents) > 1 or (
+                            len(contents) == 1 and contents[0] != ".git"
+                        ):
+                            is_valid_clone = True
+
+                    if not is_valid_clone:
+                        if os.path.exists(local_clone):
+                            logger.warning(
+                                f"Found broken or empty clone at {local_clone}. Wiping and re-cloning."
+                            )
+                            import shutil
+
+                            shutil.rmtree(local_clone)
+
+                        os.makedirs(os.path.dirname(local_clone), exist_ok=True)
+                        logger.info(f"Shallow cloning {clean_repo} to {local_clone}...")
+                        try:
+                            # Use GIT_TERMINAL_PROMPT=0 to prevent hanging on auth prompts
+                            env = os.environ.copy()
+                            env["GIT_TERMINAL_PROMPT"] = "0"
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "clone",
+                                    "--depth",
+                                    "1",
+                                    clean_repo,
+                                    local_clone,
+                                ],
+                                check=True,
+                                timeout=300,
+                                capture_output=True,
+                                text=True,
+                                env=env,
+                            )
+                        except subprocess.CalledProcessError as cpe:
+                            logger.error(f"Git clone failed: {cpe.stderr}")
+                            raise Exception(
+                                f"Failed to clone repository {clean_repo}: {cpe.stderr}"
+                            )
+                        except subprocess.TimeoutExpired as te:
+                            logger.error(f"Git clone timed out after 300 seconds: {te}")
+                            raise Exception(
+                                f"Failed to clone repository {clean_repo}: Timeout"
+                            )
+                finally:
+                    if lock_acquired:
+                        fcntl.flock(lf, fcntl.LOCK_UN)
+
+            return local_clone
+
+        return clean_repo
+
+    def _read_and_sanitize_log(self, file_path: str) -> str:
+        """A tool function for the agent to read and securely sanitize a local file."""
+        logger.info(f"Agent requested to read and sanitize file: {file_path}")
+        if not os.path.exists(file_path):
+            logger.warning(f"File {file_path} not found.")
+            return f"Error: File {file_path} not found."
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            # Pass through the 3-phase sanitizer!
+            logger.info("Executing sanitization pipeline...")
+            sanitized_content = self.sanitizer.sanitize(content)
+            return sanitized_content
+        except Exception as e:
+            logger.error(f"Error reading file {file_path}: {e}")
+            return f"Error reading file {file_path}: {e}"
+
+    def _download_openqa_log(
+        self, job_id: str, log_name: str = "autoinst-log.txt"
+    ) -> str:
+        """Downloads a specific log file from an openQA job to the local cache."""
+        logger.info(
+            f"Agent requested to download openQA log: job_id={job_id}, log_name={log_name}"
+        )
+        try:
+            # Extract numeric ID if a full openQA test URL was passed
+            job_id_str = str(job_id).strip().rstrip("/")
+            match = re.search(r"(\d+)$", job_id_str)
+            job_id_clean = match.group(1) if match else job_id_str
+
+            cached_path = self.fetcher.download_text_log(job_id_clean, log_name)
+            if cached_path:
+                logger.info(f"Successfully downloaded to cache: {cached_path}")
+                return f"Log successfully downloaded and cached at: {cached_path}. Use the read_and_sanitize_file tool with path '{cached_path}' to analyze it."
+            else:
+                logger.warning(
+                    f"Failed to download log {log_name} for job {job_id_clean}."
+                )
+                return f"Failed to download log {log_name} for job {job_id_clean}."
+        except Exception as e:
+            logger.error(f"Error executing openQA download: {e}")
+            return f"Error executing openQA download: {e}"
+
+    def _initialize_llm(self):
+        """Initializes the LangChain Agent loop and Tools with robust Auth checking."""
+        logger.debug("Checking Google AI authentication availability...")
+
+        has_auth = False
+        credentials = None
+        project = None
+
+        # Best Practice Auth Chain:
+        # 1. API Key (Google AI Studio / Developer API)
+        if "GOOGLE_API_KEY" in os.environ:
+            logger.info("Auth Check: Found GOOGLE_API_KEY in environment.")
+            has_auth = True
+        else:
+            # 2. Application Default Credentials (ADC) for Google Cloud / Vertex AI
+            try:
+                logger.debug("Auth Check: GOOGLE_API_KEY not found. Probing for ADC...")
+                credentials, project = google.auth.default()
+                if credentials:
+                    logger.info(
+                        "Auth Check: Found Application Default Credentials (ADC)."
+                    )
+                    has_auth = True
+            except DefaultCredentialsError:
+                logger.debug("Auth Check: ADC not found.")
+
+        if not has_auth:
+            logger.error(
+                "Failed to find Google AI credentials. Please export GOOGLE_API_KEY or configure ADC (e.g., 'gcloud auth application-default login')."
+            )
+            self.llm = None
+            return
+
+        try:
+            # Initialize LLM based on the discovered auth method
+            if "GOOGLE_API_KEY" not in os.environ and credentials:
+                # Use ADC for Google Cloud / Vertex AI
+                # Vertex AI REQUIRES a project ID. If google.auth.default() didn't find one, check env vars.
+                if not project:
+                    project = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get(
+                        "GCP_PROJECT"
+                    )
+
+                if not project:
+                    logger.error(
+                        "ADC credentials found, but no Google Cloud Project ID could be resolved. Please run 'gcloud config set project <YOUR_PROJECT_ID>' or export GOOGLE_CLOUD_PROJECT."
+                    )
+                    self.llm = None
+                    return
+
+                self.llm = ChatGoogleGenerativeAI(
+                    model=self.model_name,
+                    temperature=0.1,
+                    credentials=credentials,
+                    project=project,
+                    max_retries=2,
+                    timeout=60,
+                )
+            else:
+                # Natively uses GOOGLE_API_KEY
+                self.llm = ChatGoogleGenerativeAI(
+                    model=self.model_name, temperature=0.1, max_retries=2, timeout=60
+                )
+
+        except Exception as e:
+            logger.error(f"Failed to initialize Gemini LLM: {e}")
+            self.llm = None
+            return
+
+        # Define typed tools using the @tool decorator to ensure clean JSON Schemas for Gemini function calling
+        @tool
+        def read_and_sanitize_file(file_path: str) -> str:
+            """Read the contents of a local log file or source code file. It automatically redacts sensitive data (passwords, internal IPs, tokens).
+            Args:
+                file_path: The absolute path to the local file to read and sanitize.
+            """
+            return self._read_and_sanitize_log(file_path)
+
+        @tool
+        def download_openqa_log(job_id: str, log_name: str = "autoinst-log.txt") -> str:
+            """Download a specific log file from an openQA job to the local cache.
+            Args:
+                job_id: The openQA job ID or full URL (e.g., '12345678' or 'https://openqa.example.com/tests/12345678').
+                log_name: The filename of the log to download (defaults to 'autoinst-log.txt').
+            """
+            return self._download_openqa_log(job_id, log_name)
+
+        @tool
+        def fetch_web_documentation(url: str) -> str:
+            """Fetch online reference documentation or web pages (e.g., openSUSE wiki, SUSE docs, bugzilla).
+            Args:
+                url: The full HTTP/HTTPS URL of the documentation to read.
+            """
+            logger.info(f"Agent requested to fetch documentation: {url}")
+            try:
+                # MediaWiki and aggressive WAFs (Cloudflare) use TLS/JA3 and header fingerprinting.
+                # Provide a full suite of Chrome headers to prevent 403 Forbidden.
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.5",
+                    "Connection": "keep-alive",
+                    "Upgrade-Insecure-Requests": "1",
+                }
+
+                # Fast-path: Aggressive WAFs explicitly fingerprint Python's 'requests' TLS handshake (JA3).
+                # For known wikis, bypass requests entirely and immediately use curl (which has a ubiquitous TLS footprint).
+                if "opensuse.org" in url or "suse.com" in url or "suse.de" in url:
+                    logger.debug(
+                        f"Known strict domain detected. Using curl fast-path for {url}"
+                    )
+                    import subprocess
+
+                    cmd = ["curl", "-sSL", "-A", headers["User-Agent"], url]
+                    res = subprocess.run(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=15,
+                    )
+                    if res.returncode == 0 and res.stdout:
+                        return self.sanitizer.sanitize(res.stdout[:15000])
+                    else:
+                        logger.error(f"Curl fast-path failed: {res.stderr}")
+                        return f"Error fetching documentation via curl: {res.stderr}"
+
+                # Standard path for other sites
+                import requests
+
+                resp = requests.get(
+                    url,
+                    headers=headers,
+                    timeout=15,
+                    verify=not getattr(self.fetcher, "insecure", False),
+                )
+                resp.raise_for_status()
+                return self.sanitizer.sanitize(resp.text[:15000])
+
+            except Exception as e:
+                logger.error(f"Failed to fetch {url}: {e}")
+                return f"Error fetching documentation: {e}"
+
+        @tool
+        def read_repository_code(file_path: str, repo_or_dir: str = "") -> str:
+            """Read a real source code file from the target repository.
+            Args:
+                file_path: The relative path to the source file within the repository (e.g. 'lib/ipmi_backend_utils.pm').
+                repo_or_dir: Optional repository directory or URL.
+            """
+            logger.info(
+                f"Agent requested to inspect repository file: repo={repo_or_dir}, file={file_path}"
+            )
+            try:
+                base_dir = self._resolve_repo_dir(repo_or_dir)
+                target_file = os.path.join(base_dir, file_path)
+
+                if not os.path.exists(target_file):
+                    err_msg = f"Error: File '{file_path}' does not exist in repository directory '{base_dir}'."
+                    logger.warning(f"Tool outcome: {err_msg}")
+                    return err_msg
+
+                with open(target_file, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+
+                result = self.sanitizer.sanitize(content)
+                logger.info(
+                    f"Tool outcome: Successfully read {len(result)} chars from {file_path}"
+                )
+                return result
+            except Exception as e:
+                logger.error(f"Error reading repository file: {e}")
+                return f"Error inspecting repository file: {e}"
+
+        @tool
+        def search_codebase(
+            keyword: str, path_filter: str = "", repo_or_dir: str = ""
+        ) -> str:
+            """Search across the repository codebase using grep/ripgrep to locate functions, subroutines, or variables.
+            CRITICAL USAGE NOTE: Do NOT use this tool with regex like '.*' to try and read entire files. If you know the file path, you MUST use `read_repository_code` instead.
+            Args:
+                keyword: The text or regex pattern to search for (e.g. 'sub set_grub_terminal_and_timeout' or 'is_systemd_boot').
+                path_filter: Optional subdirectory or file pattern (e.g. 'lib/' or 'tests/').
+                repo_or_dir: Optional repository directory or URL.
+            """
+            logger.info(
+                f"Agent requested codebase search: keyword='{keyword}', path_filter='{path_filter}'"
+            )
+            try:
+                base_dir = self._resolve_repo_dir(repo_or_dir)
+                search_target = (
+                    os.path.join(base_dir, path_filter) if path_filter else base_dir
+                )
+
+                # Try git grep first, fall back to grep
+                cmd = [
+                    "grep",
+                    "-rnI",
+                    "--exclude-dir=.git",
+                    "--exclude-dir=.venv",
+                    keyword,
+                    search_target,
+                ]
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
+                output = res.stdout.strip()
+                if not output:
+                    msg = f"No matches found for '{keyword}' in {search_target}."
+                    logger.info(f"Tool outcome: {msg}")
+                    return msg
+
+                lines = output.split("\n")
+                if len(lines) > 40:
+                    output = (
+                        "\n".join(lines[:40])
+                        + f"\n... (truncated {len(lines) - 40} additional matches)"
+                    )
+
+                result = self.sanitizer.sanitize(output)
+                logger.info(f"Tool outcome: Found {len(lines)} matches for '{keyword}'")
+                return result
+            except Exception as e:
+                logger.error(f"Error during codebase search: {e}")
+                return f"Error searching codebase: {e}"
+
+        @tool
+        def git_blame_and_log(
+            file_path: str, action: str = "log", lines: str = "", repo_or_dir: str = ""
+        ) -> str:
+            """Inspect Git commit history or line blame for a repository file to understand original author intent and rationale.
+            Args:
+                file_path: Relative path to the file (e.g. 'lib/ipmi_backend_utils.pm').
+                action: 'log' for recent commit history, or 'blame' for line annotations.
+                lines: Optional line range for blame (e.g. '500,530').
+                repo_or_dir: Optional repository directory or URL.
+            """
+            logger.info(
+                f"Agent requested git inspection: file={file_path}, action={action}, lines={lines}"
+            )
+            try:
+                base_dir = self._resolve_repo_dir(repo_or_dir)
+                if not os.path.exists(os.path.join(base_dir, ".git")):
+                    return f"Repository directory '{base_dir}' is not a Git repository."
+
+                if action.lower() == "blame":
+                    cmd = ["git", "-C", base_dir, "blame", "--no-pager"]
+                    if lines:
+                        cmd.extend(["-L", lines])
+                    cmd.extend(["--", file_path])
+                else:
+                    cmd = [
+                        "git",
+                        "-C",
+                        base_dir,
+                        "log",
+                        "-n",
+                        "5",
+                        "--oneline",
+                        "--decorate",
+                        "--",
+                        file_path,
+                    ]
+
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
+                output = res.stdout.strip() or res.stderr.strip()
+                return self.sanitizer.sanitize(output)
+            except Exception as e:
+                logger.error(f"Error executing git command: {e}")
+                return f"Error executing git {action}: {e}"
+
+        @tool
+        def run_perl_syntax_check(file_path: str, repo_or_dir: str = "") -> str:
+            """Verify syntax and compilation of a Perl file in the repository using 'perl -cw -Ilib'.
+            Args:
+                file_path: Relative path to the Perl file (e.g. 'lib/ipmi_backend_utils.pm').
+                repo_or_dir: Optional repository directory or URL.
+            """
+            logger.info(f"Agent requested Perl syntax verification: file={file_path}")
+            try:
+                base_dir = self._resolve_repo_dir(repo_or_dir)
+                full_path = os.path.join(base_dir, file_path)
+                if not os.path.exists(full_path):
+                    return f"Error: File '{file_path}' not found in '{base_dir}'."
+
+                cmd = ["perl", "-cw", "-Ilib", "-Itests", full_path]
+                res = subprocess.run(
+                    cmd,
+                    cwd=base_dir,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=20,
+                )
+                output = (res.stderr + "\n" + res.stdout).strip()
+                return self.sanitizer.sanitize(output)
+            except Exception as e:
+                logger.error(f"Error checking Perl syntax: {e}")
+                return f"Error verifying syntax: {e}"
+
+        @tool
+        def execute_unit_tests(test_path: str, repo_or_dir: str = "") -> str:
+            """Run Perl unit tests using 'prove -Ilib <test_path>' to empirically verify that changes do not cause regressions.
+            Args:
+                test_path: Relative path to the test file (e.g. 't/41_utils.t' or 't/54_utils_bootloader.t').
+                repo_or_dir: Optional repository directory or URL.
+            """
+            logger.info(f"Agent requested test execution: test_path={test_path}")
+            try:
+                base_dir = self._resolve_repo_dir(repo_or_dir)
+                full_path = os.path.join(base_dir, test_path)
+                if not os.path.exists(full_path):
+                    return f"Error: Test file '{test_path}' not found in '{base_dir}'."
+
+                cmd = ["prove", "-v", "-Ilib", "-Itests", test_path]
+                res = subprocess.run(
+                    cmd,
+                    cwd=base_dir,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=45,
+                )
+                output = (res.stdout + "\n" + res.stderr).strip()
+                return self.sanitizer.sanitize(output)
+            except Exception as e:
+                logger.error(f"Error executing unit tests: {e}")
+                return f"Error executing unit tests: {e}"
+
+        @tool
+        def query_job_details(job_id: str) -> str:
+            """Fetch full test execution settings (DISTRI, VERSION, FLAVOR, ARCH, MACHINE, BUILD) from openQA.
+            Args:
+                job_id: The openQA job ID or URL.
+            """
+            logger.info(f"Agent requested job details for job: {job_id}")
+            try:
+                clean_id = str(job_id).strip().rstrip("/")
+                match = re.search(r"(\d+)$", clean_id)
+                job_id_clean = match.group(1) if match else clean_id
+
+                details = self.fetcher.fetch_job_details(job_id_clean)
+                if not details:
+                    return f"No job details returned for job {job_id_clean}."
+
+                settings = details.get("settings", {})
+                summary = {
+                    "id": details.get("id"),
+                    "name": details.get("name"),
+                    "result": details.get("result"),
+                    "state": details.get("state"),
+                    "DISTRI": settings.get("DISTRI"),
+                    "VERSION": settings.get("VERSION"),
+                    "FLAVOR": settings.get("FLAVOR"),
+                    "ARCH": settings.get("ARCH"),
+                    "MACHINE": settings.get("MACHINE"),
+                    "BUILD": settings.get("BUILD"),
+                }
+                return self.sanitizer.sanitize(json.dumps(summary, indent=2))
+            except Exception as e:
+                logger.error(f"Error fetching job details: {e}")
+                return f"Error fetching job details: {e}"
+
+        @tool
+        def fetch_sut_logs(job_id: str) -> str:
+            """Fetch system-under-test (SUT) logs (e.g. journalctl, dmesg, y2log) uploaded by openQA for a specific job.
+            Args:
+                job_id: The openQA job ID or URL.
+            """
+            logger.info(f"Agent requested SUT logs for job: {job_id}")
+            try:
+                clean_id = str(job_id).strip().rstrip("/")
+                match = re.search(r"(\d+)$", clean_id)
+                job_id_clean = match.group(1) if match else clean_id
+
+                paths = self.fetcher.list_and_fetch_ulogs(job_id_clean)
+                if not paths:
+                    return f"No SUT logs (ulogs) could be found or downloaded for job {job_id_clean}."
+
+                return (
+                    f"Successfully downloaded {len(paths)} SUT log(s) to cache:\n"
+                    + "\n".join(paths)
+                    + "\nUse the read_and_sanitize_file tool to analyze them."
+                )
+            except Exception as e:
+                logger.error(f"Error fetching SUT logs: {e}")
+                return f"Error fetching SUT logs: {e}"
+
+        self.tools = [
+            read_and_sanitize_file,
+            download_openqa_log,
+            fetch_web_documentation,
+            read_repository_code,
+            search_codebase,
+            git_blame_and_log,
+            run_perl_syntax_check,
+            execute_unit_tests,
+            query_job_details,
+            fetch_sut_logs,
+        ]
+
+        # Initialize Agent using LangGraph prebuilt react agent
+        self.agent = create_react_agent(self.llm, tools=self.tools)
+
+    def _load_mcp_servers(self, mcp_config_path: str):
+        """Asynchronously loads MCP servers defined in the config file and wraps their tools into the LangChain registry."""
+        if not mcp_config_path or not os.path.exists(mcp_config_path):
+            return
+
+        logger.info(f"Loading MCP Configuration from {mcp_config_path}...")
+        try:
+            with open(mcp_config_path, "r") as f:
+                config = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to read MCP config: {e}")
+            return
+
+        servers = config.get("mcpServers", {})
+        if not servers:
+            return
+
+        # Run the async loading block synchronously to setup the tools before the agent starts
+        try:
+            asyncio.run(self._async_load_mcp_servers(servers))
+        except Exception as e:
+            logger.error(f"Error bridging MCP servers: {e}")
+
+    async def _async_load_mcp_servers(self, servers: dict):
+        """Creates stdio connections to external MCP servers and registers their tools."""
+        self._mcp_contexts = (
+            []
+        )  # Keep references to prevent garbage collection closing the stdio pipes
+
+        for server_name, server_config in servers.items():
+            cmd = server_config.get("command")
+            args = server_config.get("args", [])
+            env = server_config.get("env", None)
+
+            if not cmd:
+                logger.warning(
+                    f"MCP Server '{server_name}' missing 'command'. Skipping."
+                )
+                continue
+
+            logger.info(f"Bridging MCP Server '{server_name}'...")
+            try:
+                # Merge existing env with server env
+                spawn_env = os.environ.copy()
+                if env:
+                    spawn_env.update(env)
+
+                server_params = StdioServerParameters(
+                    command=cmd, args=args, env=spawn_env
+                )
+
+                # We must use AsyncExitStack to keep the stdio connections alive across the lifecycle of the agent
+                from contextlib import AsyncExitStack
+
+                exit_stack = AsyncExitStack()
+                self._mcp_contexts.append(exit_stack)
+
+                stdio_transport = await exit_stack.enter_async_context(
+                    stdio_client(server_params)
+                )
+                stdio, write = stdio_transport
+                session = await exit_stack.enter_async_context(
+                    ClientSession(stdio, write)
+                )
+                await session.initialize()
+
+                # Fetch available tools from the MCP server
+                tools_response = await session.list_tools()
+
+                for mcp_tool in tools_response.tools:
+                    tool_name = f"{server_name}_{mcp_tool.name}".replace("-", "_")
+                    description = (
+                        mcp_tool.description
+                        or f"MCP tool {mcp_tool.name} from {server_name}"
+                    )
+
+                    # Create a synchronous wrapper that accepts a single JSON string
+                    def make_tool_func(sess, name, sanitizer, raw_schema):
+                        # We embed the original JSON schema in the docstring so the LLM knows how to format the JSON string
+                        schema_str = json.dumps(raw_schema, indent=2)
+
+                        @tool
+                        def tool_func(json_args: str = "{}") -> str:
+                            logger.info(
+                                f"Agent requested MCP tool '{name}' with args: {json_args}"
+                            )
+                            try:
+                                parsed_args = json.loads(json_args) if json_args else {}
+                                result = asyncio.run(
+                                    sess.call_tool(name, arguments=parsed_args)
+                                )
+                                output = ""
+                                for content in result.content:
+                                    if content.type == "text":
+                                        output += content.text + "\n"
+                                    else:
+                                        output += f"[Non-text content of type {content.type}]\n"
+                                return sanitizer.sanitize(output)
+                            except json.JSONDecodeError:
+                                return "Error: Arguments must be a valid JSON string."
+                            except Exception as err:
+                                logger.error(f"MCP tool '{name}' failed: {err}")
+                                return f"Error executing MCP tool '{name}': {err}"
+
+                        tool_func.name = tool_name
+                        tool_func.description = f"{description}\n\nYou MUST pass a single string named 'json_args' containing a valid JSON object matching this schema:\n{schema_str}"
+                        return tool_func
+
+                    lc_tool = make_tool_func(
+                        session, mcp_tool.name, self.sanitizer, mcp_tool.inputSchema
+                    )
+                    self.tools.append(lc_tool)
+                    logger.debug(f"Registered MCP tool: {tool_name}")
+
+            except Exception as e:
+                logger.error(f"Failed to bridge MCP Server '{server_name}': {e}")
+
+        # Re-initialize the LangGraph agent now that self.tools contains both local and MCP tools
+        if self.llm:
+            self.agent = create_react_agent(self.llm, tools=self.tools)
+
+    def _extract_and_save_patch(self, text: str, issue_summary: str) -> bool:
+        """Extracts a markdown diff from the text and saves it to a structured folder."""
+        # Sanitize the issue summary to create a safe folder name (first 40 chars)
+        safe_name = re.sub(
+            r"[^a-zA-Z0-9_-]", "_", (issue_summary or "unknown_issue")[:40]
+        ).strip("_")
+        patch_dir = os.path.join(os.getcwd(), "fixes", safe_name)
+
+        # Look for a diff or patch markdown block
+        matches = re.findall(
+            r"```(?:diff|patch)\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE
+        )
+
+        if matches:
+            os.makedirs(patch_dir, exist_ok=True)
+            patch_file = os.path.join(patch_dir, "proposed_fix.patch")
+            with open(patch_file, "w") as f:
+                # Write the first matched diff block
+                f.write(matches[0].strip() + "\n")
+            logger.info(f"Patch successfully extracted and saved to: {patch_file}")
+            print(f"\n[+] SUCCESS: Patch file generated at {patch_file}")
+            return True
+        else:
+            logger.warning(
+                "No ```diff block found in the agent's response to save as a patch file."
+            )
+            return False
+
+    def _build_system_prompt(self, args) -> str:
+        """Constructs the initial directive for the agent based on user arguments."""
+        prompt = (
+            "You are an expert openQA automation engineer and systems debugger.\n"
+            "Your goal is to perform a deep root cause analysis of the failure and generate a complete, production-ready unified diff patch adhering to the highest software engineering standards.\n\n"
+            "MANDATORY RESEARCH PHASE: Before drafting any code, you MUST autonomously research unfamiliar concepts or new technologies mentioned in the failure summary or triage notes. Use `fetch_web_documentation` to understand correct configuration paths and commands. Do not guess or rely on outdated training data. You are expected to bridge knowledge gaps autonomously, even if the user provides minimal triage info.\n\n"
+            "CORE ENGINEERING PRINCIPLES FOR FIXES:\n"
+            "1. STRICT BAN ON SUBROUTINE SHADOWING / RE-DECLARATION: If a stack trace indicates that a subroutine in a specific package/module failed, you MUST locate and modify that EXACT subroutine in its native file. You are STRICTLY FORBIDDEN from creating a new function with the same name in another file. Because many languages use explicit package qualifiers, creating a duplicate function in another module has ZERO effect and the test will continue to fail!\n"
+            "2. EXAMINE EXISTING CODE FIRST & FIT ORGANICALLY: You must thoroughly examine the existing code lines. CRITICAL: Use `read_repository_code` to read entire files. Do NOT misuse `search_codebase` with wildcard regex (like `.*`) to attempt to read files. Make your fix fit into the existing module, subroutine, and logic structure. Never create isolated or duplicate subroutines when an existing one should be updated.\n"
+            "3. VERIFY TARGET EXISTENCE (NO HALLUCINATIONS): Never propose a fix or `sed` command against a subroutine without first using `search_codebase` to guarantee that subroutine actually exists and is named exactly as you think.\n"
+            "4. CO-CORRECT DEFECTS IN EXISTING CODE: If you discover pre-existing defects, code smells, or unhandled edge cases in the surrounding code during your examination, correct them together with your fix.\n"
+            "5. FUNCTIONAL EQUIVALENCE & EXTENSIBILITY: Your fix must be complete, compact, accurate, and fully functional with existing code. Do not create a narrow fix that only addresses a symptom while sacrificing capability. For example, if existing command A accomplishes objectives C and D, and you update command A to be (A or B), then both branch A and branch B must fully accomplish C and D across all execution paths.\n"
+            "6. MULTI-LAYER COMPLETENESS CHECK (CALLER + CALLEE + TESTS): A pull request is not production-ready unless it modifies the entire stack. Test failures rarely happen solely in the top-level test module. Your fix must address the root cause subroutine in the backend utility library, update the caller test module that triggered it, AND update the corresponding unit tests.\n"
+            "7. MULTI-ARCHITECTURE, MULTI-BACKEND & MULTI-PRODUCT COMPATIBILITY: Ensure your fix is universally robust across all target architectures, backends, products, and execution targets. In particular, ensure all remote test executions properly support routing commands to the remote target host (e.g., executing via SSH rather than locally) if the framework provides a remote host parameter. Detection helpers must test the remote target machine using appropriate remote execution wrappers, never local worker file operators.\n"
+            "8. STYLISTIC MIMICRY & CONSISTENCY: When proposing fixes to existing modules, you MUST write in the exact stylistic idioms of the surrounding code. For example, if the surrounding code executes commands via a specific multi-line variable assignment and SSH wrapper, you MUST follow that exact pattern for your new commands. Do not simplify or modernize the syntax unless you are explicitly fixing a defect in the original style. Consistency with the repository's established style is mandatory.\n"
+            "9. HIGHEST QUALITY STANDARDS & BEST PRACTICES: Strive for clean, idiomatic code, comprehensive error handling, and automated unit test coverage. Fixes must improve the overall system architecture, not merely patch around symptoms.\n"
+            "10. CONFIDENTIALITY & ZERO HARDCODING: Never hardcode or leak plain passwords, secret tokens, private API keys, internal IP addresses, specific private infrastructure hostnames, or prohibited data. All implementations must use generalized, secure approaches.\n\n"
+            "OUTPUT REQUIREMENT: You MUST output the final proposed code fix as a unified diff enclosed in a markdown ```diff block.\n\n"
+        )
+
+        if self.past_lessons:
+            prompt += (
+                "LESSONS LEARNED FROM PAST FIXES (Do not repeat these mistakes):\n"
+            )
+            for lesson in self.past_lessons:
+                prompt += f"- {lesson}\n"
+            prompt += "\n"
+
+        prompt += (
+            f"CURRENT FAILURE SUMMARY: {self.sanitizer.sanitize(args.main_point)}\n"
+        )
+
+        if getattr(args, "issue_triage", None):
+            prompt += f"USER TRIAGE / SUSPECTED CAUSE: {self.sanitizer.sanitize(args.issue_triage)}\n"
+
+        if getattr(args, "workaround", None):
+            prompt += f"KNOWN WORKAROUND: {self.sanitizer.sanitize(args.workaround)}\n"
+
+        if getattr(args, "reproducer", None):
+            prompt += (
+                f"REPRODUCER INFO / STEPS: {self.sanitizer.sanitize(args.reproducer)}\n"
+            )
+
+        if getattr(args, "extra_source", None):
+            prompt += f"REFERENCE DOCUMENTATION / SOURCES: {self.sanitizer.sanitize(args.extra_source)}\n(Use your fetch_web_documentation tool to consult these links)\n"
+
+        if getattr(args, "all_cases", None):
+            prompt += f"AFFECTED REPOSITORIES & PATHS: {self.sanitizer.sanitize(args.all_cases)}\n(Use your read_repository_code tool to inspect the real files in these repos)\n"
+
+        if getattr(args, "must_do", None):
+            prompt += f"MUST DO: {self.sanitizer.sanitize(args.must_do)}\n"
+        if getattr(args, "must_not_do", None):
+            prompt += f"MUST NOT DO: {self.sanitizer.sanitize(args.must_not_do)}\n"
+
+        if getattr(args, "openqa_job", None):
+            prompt += (
+                f"\nThe user provided openQA job link/ID: {self.sanitizer.sanitize(args.openqa_job)}.\n"
+                "First, download 'autoinst-log.txt' or test logs to inspect the exact failure and stack trace.\n"
+                "Then inspect the actual repository code where the failing function resides before drafting your patch."
+            )
+        else:
+            prompt += (
+                f"\nThe user provided a local log file: {self.sanitizer.sanitize(getattr(args, 'issue_log', 'unknown'))}.\n"
+                f"Read and sanitize the file to inspect the error pattern: '{self.sanitizer.sanitize(getattr(args, 'issue_pattern', 'unknown'))}'."
+            )
+
+        return prompt
+
+    def run(self, args):
+        """Main execution loop for the agent."""
+        if not self.llm:
+            logger.error("LLM not initialized. Cannot run agentic loop.")
+            self.fallback_traditional_mode()
+            return
+
+        logger.info("Agent is starting the analysis phase...")
+        self._default_repo = getattr(args, "all_cases", None)
+        system_directive = self._build_system_prompt(args)
+
+        try:
+            # We inject our system directive as a SystemMessage to set the behavior
+            messages = [SystemMessage(content=system_directive)]
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Begin your analysis. Use tools to gather data, then explain the root cause and propose a fix.",
+                }
+            )
+
+            config = {"recursion_limit": args.agent_max_turns}
+
+            soft_limit_warned = False
+            soft_limit = int(args.max_tokens * 0.8) if args.max_tokens else None
+            hard_limit = args.max_tokens
+
+            total_tokens = 0
+            final_response = None
+
+            # Stream the agent's execution step by step to monitor tokens
+            for state in self.agent.stream(
+                {"messages": messages}, config=config, stream_mode="values"
+            ):
+                last_msg = state["messages"][-1]
+
+                # Attempt to extract token usage from Gemini metadata
+                if hasattr(last_msg, "usage_metadata") and last_msg.usage_metadata:
+                    total_tokens = last_msg.usage_metadata.get(
+                        "total_token_count", total_tokens
+                    )
+                elif (
+                    hasattr(last_msg, "response_metadata")
+                    and last_msg.response_metadata
+                ):
+                    token_usage = last_msg.response_metadata.get("token_usage", {})
+                    if hasattr(token_usage, "totalTokens"):
+                        total_tokens = getattr(token_usage, "totalTokens")
+                    elif isinstance(token_usage, dict):
+                        total_tokens = token_usage.get("totalTokens", total_tokens)
+
+                if hard_limit and total_tokens >= hard_limit:
+                    logger.warning(
+                        f"Hard token limit reached ({total_tokens} >= {hard_limit}). Stopping agent."
+                    )
+                    self.fallback_traditional_mode()
+                    return
+
+                if soft_limit and total_tokens >= soft_limit and not soft_limit_warned:
+                    logger.warning(
+                        f"Soft token limit reached ({total_tokens} >= {soft_limit})."
+                    )
+                    ans = input(
+                        f"Warning: Token usage is at {total_tokens}, approaching hard limit of {hard_limit}. Continue? [Y/n]: "
+                    )
+                    if ans.lower() == "n":
+                        logger.info(
+                            "User chose to abort. Switching to traditional mode."
+                        )
+                        self.fallback_traditional_mode()
+                        return
+                    soft_limit_warned = True
+
+                final_response = last_msg.content
+
+            logger.info("Agent Analysis Complete:")
+            print("\n" + "=" * 80)
+
+            # Extract clean text from the final message.
+            # In LangGraph, the final message content could be a string or a list of blocks.
+            if isinstance(final_response, list):
+                # If it's a list (common for multimodal/complex responses), extract the text blocks
+                clean_text = "\n".join(
+                    [
+                        block.get("text", "")
+                        for block in final_response
+                        if isinstance(block, dict) and "text" in block
+                    ]
+                )
+            else:
+                clean_text = str(final_response)
+
+            print(clean_text)
+            print("=" * 80 + "\n")
+            logger.info(f"Agent Final Output:\n{clean_text}")
+
+            # Automatically write the proposed fix to a .patch file
+            patch_created = self._extract_and_save_patch(clean_text, args.main_point)
+            if not patch_created:
+                logger.warning(
+                    "No patch was generated by the agent. Offering fallback to traditional mode."
+                )
+                print("\n[!] The agent could not generate a valid patch.")
+                self.fallback_traditional_mode()
+
+        except Exception as e:
+            error_msg = str(e)
+            job_id_param = getattr(args, "openqa_job", None)
+            if "Recursion limit" in error_msg:
+                logger.warning(
+                    f"Agent reached max turns ({args.agent_max_turns}). Switching to traditional mode."
+                )
+                self.fallback_traditional_mode(current_job_id=job_id_param)
+            elif (
+                "429" in error_msg
+                or "RESOURCE_EXHAUSTED" in error_msg
+                or "quota" in error_msg.lower()
+            ):
+                logger.error(
+                    "API Rate Limit or Quota Exhausted (429). The agent cannot proceed autonomously."
+                )
+                self.fallback_traditional_mode(current_job_id=job_id_param)
+            else:
+                logger.error(f"Agent encountered a critical error: {e}")
+                self.fallback_traditional_mode(current_job_id=job_id_param)
+
+    def fallback_traditional_mode(self, current_job_id: str = None):
+        """Halts agentic execution and prompts the user with an interactive diagnostic shell."""
+        print("\n" + "=" * 80)
+        print("                        TRADITIONAL MODE FALLBACK (INTERACTIVE SHELL)")
+        print("=" * 80)
+        print(
+            "The autonomous agent encountered an issue, reached turn limits, or hit API quotas."
+        )
+        print(
+            "You can now manually inspect cached logs, search errors, ask single-shot AI questions, or exit.\n"
+        )
+
+        # Discover current cached files
+        cache_dir = getattr(self.fetcher, "cache_dir", None)
+        job_cache_dir = None
+        if cache_dir and current_job_id:
+            job_cache_dir = os.path.join(cache_dir, str(current_job_id))
+
+        def show_help():
+            print("\nAvailable Commands:")
+            print("  ls                 - List all files downloaded in the local cache")
+            print(
+                "  view <file>        - View the tail (last 50 lines) of a cached log file (sanitized)"
+            )
+            print(
+                "  cat <file>         - View the entire contents of a cached log file (sanitized)"
+            )
+            print(
+                "  grep <pattern>     - Search for a keyword/error pattern across all cached files"
+            )
+            print(
+                "  search <term>      - Search across the target repository using git grep/ripgrep"
+            )
+            print(
+                "  blame <file> [rng] - Run git blame on a repository file (e.g. blame lib/utils.pm 50,80)"
+            )
+            print(
+                "  history <file>     - View recent git commit log for a repository file"
+            )
+            print(
+                "  syntax <file>      - Run perl syntax compilation check ('perl -cw -Ilib <file>')"
+            )
+            print("  test <test_path>   - Run perl unit tests ('prove -Ilib <test>')")
+            print(
+                "  vars [job_id]      - View openQA test variables (DISTRI, VERSION, ARCH, etc.)"
+            )
+            print(
+                "  ask <prompt>       - Run a single-shot LLM query with a custom prompt (no tools)"
+            )
+            print(
+                "  note <lesson>      - Append a key takeaway/lesson to lessons_learned.json"
+            )
+            print(
+                "  dir                - Print the absolute path to the local cache directory"
+            )
+            print("  help               - Display this help message")
+            print("  exit / quit        - Exit the program\n")
+
+        show_help()
+
+        while True:
+            try:
+                line = input("Traditional Mode > ").strip()
+                if not line:
+                    continue
+
+                parts = line.split(maxsplit=1)
+                cmd = parts[0].lower()
+                arg = parts[1].strip() if len(parts) > 1 else ""
+
+                if cmd in ["exit", "quit", "q"]:
+                    print("Exiting Traditional Mode. Goodbye.")
+                    break
+
+                elif cmd == "help":
+                    show_help()
+
+                elif cmd == "dir":
+                    target_dir = (
+                        job_cache_dir
+                        if (job_cache_dir and os.path.exists(job_cache_dir))
+                        else cache_dir
+                    )
+                    print(f"Cache directory: {target_dir}")
+
+                elif cmd == "vars":
+                    target_job = arg or current_job_id
+                    if not target_job:
+                        print("Usage: vars <job_id>")
+                    else:
+                        details = self.fetcher.fetch_job_details(target_job)
+                        if details:
+                            settings = details.get("settings", {})
+                            print(f"\n--- OpenQA Job {target_job} Settings ---")
+                            for k in [
+                                "DISTRI",
+                                "VERSION",
+                                "FLAVOR",
+                                "ARCH",
+                                "MACHINE",
+                                "BUILD",
+                                "TEST",
+                            ]:
+                                if k in settings:
+                                    print(f"  {k}: {settings[k]}")
+                            print("---------------------------------------\n")
+                        else:
+                            print(f"Could not retrieve settings for job {target_job}.")
+
+                elif cmd == "search":
+                    if not arg:
+                        print("Usage: search <keyword>")
+                        continue
+                    repo_dir = self._resolve_repo_dir()
+                    print(f"Searching for '{arg}' in {repo_dir}...")
+                    cmd_exec = [
+                        "grep",
+                        "-rnI",
+                        "--exclude-dir=.git",
+                        "--exclude-dir=.venv",
+                        arg,
+                        repo_dir,
+                    ]
+                    res = subprocess.run(
+                        cmd_exec,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    out = res.stdout.strip()
+                    if out:
+                        for l in out.split("\n")[:30]:
+                            print(self.sanitizer.sanitize(l))
+                    else:
+                        print(f"No matches found for '{arg}'.")
+
+                elif cmd == "blame":
+                    if not arg:
+                        print("Usage: blame <file_path> [line_range e.g. 100,120]")
+                        continue
+                    args_split = arg.split()
+                    fpath = args_split[0]
+                    rng = args_split[1] if len(args_split) > 1 else ""
+                    repo_dir = self._resolve_repo_dir()
+                    cmd_exec = ["git", "-C", repo_dir, "blame", "--no-pager"]
+                    if rng:
+                        cmd_exec.extend(["-L", rng])
+                    cmd_exec.extend(["--", fpath])
+                    res = subprocess.run(
+                        cmd_exec,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    print(self.sanitizer.sanitize(res.stdout or res.stderr))
+
+                elif cmd == "history":
+                    if not arg:
+                        print("Usage: history <file_path>")
+                        continue
+                    repo_dir = self._resolve_repo_dir()
+                    cmd_exec = [
+                        "git",
+                        "-C",
+                        repo_dir,
+                        "log",
+                        "-n",
+                        "8",
+                        "--oneline",
+                        "--decorate",
+                        "--",
+                        arg,
+                    ]
+                    res = subprocess.run(
+                        cmd_exec,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    print(self.sanitizer.sanitize(res.stdout or res.stderr))
+
+                elif cmd == "syntax":
+                    if not arg:
+                        print("Usage: syntax <file_path>")
+                        continue
+                    repo_dir = self._resolve_repo_dir()
+                    full_p = os.path.join(repo_dir, arg)
+                    cmd_exec = ["perl", "-cw", "-Ilib", "-Itests", full_p]
+                    res = subprocess.run(
+                        cmd_exec,
+                        cwd=repo_dir,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    print(
+                        self.sanitizer.sanitize(
+                            (res.stderr + "\n" + res.stdout).strip()
+                        )
+                    )
+
+                elif cmd == "test":
+                    if not arg:
+                        print("Usage: test <test_file_path e.g. t/41_utils.t>")
+                        continue
+                    repo_dir = self._resolve_repo_dir()
+                    cmd_exec = ["prove", "-v", "-Ilib", "-Itests", arg]
+                    res = subprocess.run(
+                        cmd_exec,
+                        cwd=repo_dir,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    print(
+                        self.sanitizer.sanitize(
+                            (res.stdout + "\n" + res.stderr).strip()
+                        )
+                    )
+
+                elif cmd == "ls":
+                    target_dir = (
+                        job_cache_dir
+                        if (job_cache_dir and os.path.exists(job_cache_dir))
+                        else cache_dir
+                    )
+                    if not target_dir or not os.path.exists(target_dir):
+                        print("Cache directory is empty or does not exist yet.")
+                    else:
+                        files = os.listdir(target_dir)
+                        if not files:
+                            print(f"No files found in {target_dir}.")
+                        else:
+                            print(f"Cached files in {target_dir}:")
+                            for f in files:
+                                size = os.path.getsize(os.path.join(target_dir, f))
+                                print(f"  - {f} ({size} bytes)")
+
+                elif cmd in ["view", "cat"]:
+                    if not arg:
+                        print(f"Usage: {cmd} <filename>")
+                        continue
+                    target_dir = (
+                        job_cache_dir
+                        if (job_cache_dir and os.path.exists(job_cache_dir))
+                        else cache_dir
+                    )
+                    file_path = os.path.join(target_dir, arg) if target_dir else arg
+                    if not os.path.exists(file_path):
+                        # Try direct path
+                        file_path = arg
+                    if not os.path.exists(file_path):
+                        print(f"Error: File '{arg}' not found.")
+                        continue
+
+                    try:
+                        with open(
+                            file_path, "r", encoding="utf-8", errors="replace"
+                        ) as f:
+                            lines = f.readlines()
+
+                        if cmd == "view" and len(lines) > 50:
+                            content = "".join(lines[-50:])
+                            print(f"--- Showing last 50 lines of {arg} ---")
+                        else:
+                            content = "".join(lines)
+
+                        # Always sanitize before printing
+                        sanitized = self.sanitizer.sanitize(content)
+                        print(sanitized)
+                    except Exception as err:
+                        print(f"Error reading file: {err}")
+
+                elif cmd == "grep":
+                    if not arg:
+                        print("Usage: grep <keyword>")
+                        continue
+                    target_dir = (
+                        job_cache_dir
+                        if (job_cache_dir and os.path.exists(job_cache_dir))
+                        else cache_dir
+                    )
+                    if not target_dir or not os.path.exists(target_dir):
+                        print("No cached directory to search.")
+                        continue
+
+                    pattern = arg.lower()
+                    print(f"Searching for '{arg}' across cached files...")
+                    match_count = 0
+                    for root, _, files in os.walk(target_dir):
+                        for fname in files:
+                            fpath = os.path.join(root, fname)
+                            try:
+                                with open(
+                                    fpath, "r", encoding="utf-8", errors="replace"
+                                ) as f:
+                                    for idx, row in enumerate(f, 1):
+                                        if pattern in row.lower():
+                                            match_count += 1
+                                            print(
+                                                f"[{fname}:{idx}] {self.sanitizer.sanitize(row.strip())}"
+                                            )
+                                            if match_count >= 30:
+                                                print("... (truncated at 30 matches)")
+                                                break
+                            except Exception:
+                                pass
+                    if match_count == 0:
+                        print(f"No matches found for '{arg}'.")
+
+                elif cmd == "note":
+                    if not arg:
+                        print("Usage: note <lesson to record for future runs>")
+                        continue
+                    self._save_memory(arg)
+                    print(f"Lesson saved to {self.memory_file}: '{arg}'")
+
+                elif cmd == "ask":
+                    if not arg:
+                        print("Usage: ask <prompt>")
+                        continue
+                    if not self.llm:
+                        print(
+                            "Error: LLM is not initialized (no credentials). Cannot make AI queries."
+                        )
+                        continue
+                    print("Sanitizing query and sending to LLM...")
+                    try:
+                        sanitized_prompt = self.sanitizer.sanitize(arg)
+                        res = self.llm.invoke(sanitized_prompt)
+                        print("\n--- LLM Response ---")
+                        print(res.content)
+                        print("--------------------\n")
+                    except Exception as err:
+                        print(f"Error calling LLM: {err}")
+
+                else:
+                    print(
+                        f"Unknown command: '{cmd}'. Type 'help' to see available commands."
+                    )
+
+            except (EOFError, KeyboardInterrupt):
+                print("\nExiting Traditional Mode.")
+                break
+            except Exception as err:
+                print(f"An unexpected error occurred in traditional mode: {err}")

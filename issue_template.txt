@@ -1,0 +1,82 @@
+=============================================================================
+                      Agentic Job Fixer - Issue Template
+=============================================================================
+Instructions:
+Fill out the fields below. The Agentic openQA Job Fixer can parse this file 
+directly via the '--issue-template' argument to automatically load all context.
+
+NOTE ON CONFIDENTIALITY: Do not include raw passwords, private keys, or 
+sensitive tokens in this file. While the tool features a multi-phase 
+sanitization pipeline, the best practice is to omit them entirely.
+
+-----------------------------------------------------------------------------
+[MAIN_POINT]
+# (Required) A concise summary of the failure (e.g., "Network configuration fails during boot").
+
+
+
+[ISSUE_PATTERN]
+# (Required if no OPENQA_JOB provided) The specific error message, stack trace, or text pattern to search for in the logs.
+
+
+
+[ISSUE_LOG]
+# (Required if no OPENQA_JOB provided) Absolute local path or URL to the primary log file containing the error.
+
+
+
+[OPENQA_JOB]
+# (Optional) Comma-separated list of failed openQA job links or numeric IDs.
+
+
+
+[ISSUE_TRIAGE]
+# (Highly Recommended) Your initial judgment or suspected root cause. 
+# Explicitly mention any new technologies or architectural shifts. The agent 
+# will initiate a Mandatory Research Phase to learn about them before coding.
+
+
+
+[ALL_CASES]
+# (Highly Recommended) Comma-separated list of local directory paths or Git URLs to the affected repositories.
+# Providing this prevents the AI from hallucinating code, allowing it to organically integrate the fix.
+
+
+
+[EXTRA_SOURCE]
+# (Optional) Comma-separated URLs to reference documentation, wikis, or bug tracker tickets.
+# The agent uses this to bridge knowledge gaps regarding new bootloaders, configurations, etc.
+
+
+
+[EXTRA_LOG]
+# (Optional) Comma-separated list of absolute paths to additional helpful log files (e.g., SUT kernel logs).
+
+
+
+[MULTI_MODAL_LOG]
+# (Optional) Comma-separated list of absolute paths or URLs to screenshots/images.
+
+
+
+[REPRODUCER]
+# (Optional) Text instructions or absolute path to an executable reproducer script.
+
+
+
+[WORKAROUND]
+# (Optional) Text description of a known workaround to bypass the failure.
+
+
+
+[MUST_DO]
+# (Optional) Strict constraints or actions the agent MUST perform in its fix (e.g., "Must update unit tests").
+
+
+
+[MUST_NOT_DO]
+# (Optional) Strict constraints or actions the agent MUST NOT perform (e.g., "Do not modify legacy fallback paths").
+
+
+
+=============================================================================

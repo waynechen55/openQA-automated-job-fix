@@ -1,0 +1,51 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.env
+
+# Logs and databases
+logs/
+*log*
+*.sqlite
+*.db
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Cache and persistent data
+cache/
+.openqa-fixer/
+lessons_learned.json
+
+# Test coverage
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Backup and temporary files
+*~
+*.bak
+*.swp
+*backup*
+*.tmp
+
+# Miscellaneous specific ignores
+*.pp
+*.te
+history_command
+
+# Output directories
+fixes/
