@@ -21,6 +21,14 @@ from langchain_core.messages import SystemMessage
 
 logger = logging.getLogger(__name__)
 
+def _get_mcp_tool_input_schema(mcp_tool: Any) -> Dict[str, Any]:
+    schema = getattr(mcp_tool, "input_schema", None)
+    if schema is None:
+        schema = getattr(mcp_tool, "inputSchema", None)
+    if not isinstance(schema, dict):
+        raise ValueError(f"MCP tool {mcp_tool.name} has no input schema")
+    return schema
+
 
 class FixerAgent:
     def __init__(
@@ -737,7 +745,7 @@ class FixerAgent:
                         return tool_func
 
                     lc_tool = make_tool_func(
-                        session, mcp_tool.name, self.sanitizer, mcp_tool.inputSchema
+                        session, mcp_tool.name, self.sanitizer, _get_mcp_tool_input_schema(mcp_tool)
                     )
                     self.tools.append(lc_tool)
                     logger.debug(f"Registered MCP tool: {tool_name}")
