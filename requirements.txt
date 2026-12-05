@@ -3,7 +3,7 @@ langgraph>=0.0.20
 langchain-google-genai>=1.0.0
 openqa_client>=4.2.2
 detect-secrets>=1.4.0
-requests>=2.31.0
+requests>=2.34.2
 colorama>=0.4.6
 google-auth>=2.23.0
 mcp<1.2.0
