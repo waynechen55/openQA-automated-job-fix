@@ -1,6 +1,6 @@
 # 🤖 Agentic openQA Job Fixer
 
-![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)
+![Python Version](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-Apache%202.0-green)
 ![CI Pipeline](https://github.com/os-autoinst/openQA-automated-job-fix/actions/workflows/ci.yml/badge.svg)
 
@@ -39,7 +39,7 @@ Extensible by design, the agent dynamically integrates with external [Model Cont
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Linux or macOS with Python 3.8+
+- Linux or macOS with Python 3.11+
 - `git`, `perl`, and `curl` installed.
 - **Google Cloud ADC** (run `gcloud auth application-default login`) OR export your `GOOGLE_API_KEY`.
 
