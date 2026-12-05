@@ -9,7 +9,7 @@ google-auth>=2.63.1
 mcp<2.4.0
 
 # Development and Testing Dependencies
-pytest>=7.4.0
+pytest>=9.2.0
 pytest-cov>=7.1.0
 pytest-mock>=3.17.0
 black>=26.10.1
