@@ -4,7 +4,8 @@ import logging
 import re
 import subprocess
 import asyncio
-from typing import List, Dict, Any
+import errno
+from typing import Dict, Any, TextIO
 
 import google.auth
 from google.auth.exceptions import DefaultCredentialsError
@@ -29,6 +30,38 @@ def _get_mcp_tool_input_schema(mcp_tool: Any) -> Dict[str, Any]:
     if not isinstance(schema, dict):
         raise ValueError(f"MCP tool {mcp_tool.name} has no input schema")
     return schema
+
+
+def _acquire_repo_lock(lock_file: TextIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        lock_file.seek(0)
+        try:
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as err:
+            if (
+                err.errno in (errno.EACCES, errno.EDEADLK)
+                or getattr(err, "winerror", None) == 33
+            ):
+                raise BlockingIOError from err
+            raise
+    else:
+        import fcntl
+
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_repo_lock(lock_file: TextIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 class FixerAgent:
@@ -97,20 +130,23 @@ class FixerAgent:
             local_clone = os.path.join(cache_base, "repos", repo_name)
 
             # File locking to prevent concurrent tool calls from wiping/cloning over each other
-            import fcntl
             import time
 
             lock_file = f"{local_clone}.lock"
             os.makedirs(os.path.dirname(local_clone), exist_ok=True)
 
-            with open(lock_file, "w") as lf:
+            with open(lock_file, "a+") as lf:
+                lf.seek(0, os.SEEK_END)
+                if lf.tell() == 0:
+                    lf.write("\0")
+                    lf.flush()
                 try:
                     # Wait up to 300s to acquire the lock (in case another thread is cloning)
-                    # We use an active wait loop for fcntl since it doesn't have a native timeout parameter
+                    # We use an active wait loop because the platform lock APIs have no shared timeout interface
                     lock_acquired = False
                     for _ in range(60):
                         try:
-                            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            _acquire_repo_lock(lf)
                             lock_acquired = True
                             break
                         except BlockingIOError:
@@ -173,7 +209,7 @@ class FixerAgent:
                             )
                 finally:
                     if lock_acquired:
-                        fcntl.flock(lf, fcntl.LOCK_UN)
+                        _release_repo_lock(lf)
 
             return local_clone
 

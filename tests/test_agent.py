@@ -5,11 +5,10 @@ from openqa_fixer.sanitizer import DataSanitizer
 
 
 @pytest.fixture
-def mock_agent():
+def mock_agent(tmp_path):
     sanitizer = DataSanitizer()
     fetcher = MagicMock()
-    # Provide a mock cache directory
-    fetcher.cache_dir = "/tmp/mock_cache"
+    fetcher.cache_dir = str(tmp_path / "cache")
     return FixerAgent(sanitizer, fetcher)
 
 
@@ -25,10 +24,10 @@ def test_resolve_repo_dir_strips_github_blob(mock_agent):
         mock_isdir.return_value = False
         mock_run.return_value = MagicMock(returncode=0)
 
-        # We also need to mock fcntl file locking to avoid actual disk IO during test
-        with patch("fcntl.flock"):
-            with patch("builtins.open"):
-                result = mock_agent._resolve_repo_dir(raw_url)
+        with patch("openqa_fixer.agent._acquire_repo_lock"), patch(
+            "openqa_fixer.agent._release_repo_lock"
+        ):
+            result = mock_agent._resolve_repo_dir(raw_url)
 
         # Verify the directory name is clean
         assert result.endswith("os-autoinst-distri-opensuse")
@@ -59,9 +58,10 @@ def test_resolve_repo_dir_handles_empty_clone(mock_agent):
 
         mock_run.return_value = MagicMock(returncode=0)
 
-        with patch("fcntl.flock"):
-            with patch("builtins.open"):
-                mock_agent._resolve_repo_dir(clean_url)
+        with patch("openqa_fixer.agent._acquire_repo_lock"), patch(
+            "openqa_fixer.agent._release_repo_lock"
+        ):
+            mock_agent._resolve_repo_dir(clean_url)
 
         # Verify the system detected it was broken and called rmtree to wipe it
         mock_rmtree.assert_called_once()

@@ -2,26 +2,30 @@ import pytest
 import os
 from unittest.mock import patch, MagicMock
 from openqa_fixer.openqa_fetcher import OpenQAFetcher
-from openqa_client.exceptions import RequestError
 import requests
 
 
-def test_fetcher_initialization():
-    fetcher = OpenQAFetcher("https://openqa.example.com", insecure=True)
+@pytest.fixture
+def fetcher():
+    with patch("openqa_fixer.openqa_fetcher.OpenQA_Client"):
+        return OpenQAFetcher(
+            "https://openqa.example.com", apibase="/api/v1", insecure=True
+        )
+
+
+def test_fetcher_initialization(fetcher):
     assert fetcher.insecure is True
     assert fetcher.host == "https://openqa.example.com"
 
 
 @patch("requests.get")
-def test_fallback_direct_download_success(mock_get):
-    fetcher = OpenQAFetcher("https://openqa.example.com", insecure=True)
-
+def test_fallback_direct_download_success(mock_get, fetcher, tmp_path):
     mock_response = MagicMock()
     mock_response.content = b"fake log content"
     mock_response.raise_for_status.return_value = None
     mock_get.return_value = mock_response
 
-    save_path = "/tmp/test_log.txt"
+    save_path = str(tmp_path / "test_log.txt")
     result = fetcher._fallback_direct_download("123", "journal.txt", save_path)
 
     assert result == save_path
@@ -31,9 +35,7 @@ def test_fallback_direct_download_success(mock_get):
 
 
 @patch("requests.get")
-def test_fallback_direct_download_404(mock_get):
-    fetcher = OpenQAFetcher("https://openqa.example.com", insecure=True)
-
+def test_fallback_direct_download_404(mock_get, fetcher, tmp_path):
     mock_response = MagicMock()
     mock_response.status_code = 404
 
@@ -45,6 +47,6 @@ def test_fallback_direct_download_404(mock_get):
     mock_get.return_value = mock_response
 
     result = fetcher._fallback_direct_download(
-        "123", "nonexistent.txt", "/tmp/nonexistent.txt"
+        "123", "nonexistent.txt", str(tmp_path / "nonexistent.txt")
     )
     assert result is None
