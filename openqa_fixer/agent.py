@@ -983,7 +983,7 @@ class FixerAgent:
                 logger.error(f"Agent encountered a critical error: {e}")
                 self.fallback_traditional_mode(current_job_id=job_id_param)
 
-    def fallback_traditional_mode(self, current_job_id: str = None):
+    def fallback_traditional_mode(self, current_job_id: str | None = None):
         """Halts agentic execution and prompts the user with an interactive diagnostic shell."""
         print("\n" + "=" * 80)
         print("                        TRADITIONAL MODE FALLBACK (INTERACTIVE SHELL)")
@@ -1241,14 +1241,14 @@ class FixerAgent:
                     try:
                         with open(
                             file_path, "r", encoding="utf-8", errors="replace"
-                        ) as f:
-                            lines = f.readlines()
+                        ) as input_file:
+                            file_lines = input_file.readlines()
 
-                        if cmd == "view" and len(lines) > 50:
-                            content = "".join(lines[-50:])
+                        if cmd == "view" and len(file_lines) > 50:
+                            content = "".join(file_lines[-50:])
                             print(f"--- Showing last 50 lines of {arg} ---")
                         else:
-                            content = "".join(lines)
+                            content = "".join(file_lines)
 
                         # Always sanitize before printing
                         sanitized = self.sanitizer.sanitize(content)
@@ -1278,8 +1278,8 @@ class FixerAgent:
                             try:
                                 with open(
                                     fpath, "r", encoding="utf-8", errors="replace"
-                                ) as f:
-                                    for idx, row in enumerate(f, 1):
+                                ) as input_file:
+                                    for idx, row in enumerate(input_file, 1):
                                         if pattern in row.lower():
                                             match_count += 1
                                             print(

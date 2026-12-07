@@ -202,7 +202,9 @@ class OpenQAFetcher:
             logger.error(f"Direct fetch fallback failed for {url}: {e}")
             return {}
 
-    def download_text_log(self, job_id: str, log_name: str = "autoinst-log.txt") -> str:
+    def download_text_log(
+        self, job_id: str, log_name: str = "autoinst-log.txt"
+    ) -> str | None:
         """
         Downloads a specific text log and caches it locally.
         Returns the absolute path to the cached file, or None if it fails.
@@ -269,7 +271,7 @@ class OpenQAFetcher:
 
     def _fallback_direct_download(
         self, job_id: str, log_name: str, save_path: str
-    ) -> str:
+    ) -> str | None:
         """Attempts a direct HTTP GET request if the authenticated client fails (e.g. for raw text files)."""
         logger.debug("Attempting direct HTTP fallback download...")
         url = f"{self.host}/tests/{job_id}/file/{log_name}"

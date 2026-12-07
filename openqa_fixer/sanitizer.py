@@ -318,6 +318,11 @@ class DataSanitizer:
                     )
                     return f"\n[PHASE_3_FAILURE_REDACTED: {len(chunk)} chars]\n", 1
 
+            logger.error(
+                f"Phase 3 chunk {chunk_idx}/{total_chunks} exhausted retries without a result. Redacting the chunk."
+            )
+            return f"\n[PHASE_3_FAILURE_REDACTED: {len(chunk)} chars]\n", 1
+
         # Pre-processing: If the text is massive, we do not skip Phase 3.
         # Instead, we perform Semantic Density Filtering to extract only lines that likely contain context (errors, keys, URLs, variables).
         import re
