@@ -5,6 +5,7 @@ import re
 import subprocess
 import asyncio
 import errno
+import sys
 from typing import Dict, Any, TextIO
 
 import google.auth
@@ -33,7 +34,7 @@ def _get_mcp_tool_input_schema(mcp_tool: Any) -> Dict[str, Any]:
 
 
 def _acquire_repo_lock(lock_file: TextIO) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         lock_file.seek(0)
@@ -53,7 +54,7 @@ def _acquire_repo_lock(lock_file: TextIO) -> None:
 
 
 def _release_repo_lock(lock_file: TextIO) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         lock_file.seek(0)
