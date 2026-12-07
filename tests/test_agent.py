@@ -16,18 +16,10 @@ def test_resolve_repo_dir_strips_github_blob(mock_agent):
     # Test that hallucinated web URLs are stripped correctly
     raw_url = "https://github.com/os-autoinst/os-autoinst-distri-opensuse/blob/master/"
 
-    with patch("subprocess.run") as mock_run, patch(
-        "os.path.exists"
-    ) as mock_exists, patch("os.path.isdir") as mock_isdir:
-        # Pretend the repo doesn't exist yet, forcing a clone
-        mock_exists.return_value = False
-        mock_isdir.return_value = False
+    with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
 
-        with patch("openqa_fixer.agent._acquire_repo_lock"), patch(
-            "openqa_fixer.agent._release_repo_lock"
-        ):
-            result = mock_agent._resolve_repo_dir(raw_url)
+        result = mock_agent._resolve_repo_dir(raw_url)
 
         # Verify the directory name is clean
         assert result.endswith("os-autoinst-distri-opensuse")
@@ -40,28 +32,15 @@ def test_resolve_repo_dir_strips_github_blob(mock_agent):
         assert "blob" not in called_args[4]
 
 
-def test_resolve_repo_dir_handles_empty_clone(mock_agent):
+def test_resolve_repo_dir_handles_empty_clone(mock_agent, tmp_path):
     clean_url = "https://github.com/example/repo"
+    local_clone = tmp_path / "cache" / "repos" / "repo"
+    (local_clone / ".git").mkdir(parents=True)
 
-    with patch("subprocess.run") as mock_run, patch(
-        "os.path.exists"
-    ) as mock_exists, patch("os.path.isdir") as mock_isdir, patch(
-        "os.listdir"
-    ) as mock_listdir, patch(
-        "shutil.rmtree"
-    ) as mock_rmtree:
-
-        # Pretend directory exists, but is empty (simulating interrupted run)
-        mock_exists.return_value = True
-        mock_isdir.return_value = True
-        mock_listdir.return_value = [".git"]  # Only contains .git, so it's broken
-
+    with patch("subprocess.run") as mock_run, patch("shutil.rmtree") as mock_rmtree:
         mock_run.return_value = MagicMock(returncode=0)
 
-        with patch("openqa_fixer.agent._acquire_repo_lock"), patch(
-            "openqa_fixer.agent._release_repo_lock"
-        ):
-            mock_agent._resolve_repo_dir(clean_url)
+        mock_agent._resolve_repo_dir(clean_url)
 
         # Verify the system detected it was broken and called rmtree to wipe it
         mock_rmtree.assert_called_once()
