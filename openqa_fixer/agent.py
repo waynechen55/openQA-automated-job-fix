@@ -70,12 +70,14 @@ class FixerAgent:
         self,
         sanitizer,
         fetcher,
-        model_name="gemini-3.1-pro-preview",
+        llm_backend="gemini",
+        llm_model="gemini-3.1-pro-preview",
         mcp_config_path=None,
     ):
         self.sanitizer = sanitizer
         self.fetcher = fetcher
-        self.model_name = model_name
+        self.llm_backend = llm_backend
+        self.llm_model = llm_model
         self.memory_file = os.path.expanduser("~/.openqa-fixer/lessons_learned.json")
         self.past_lessons = []
 
@@ -261,71 +263,124 @@ class FixerAgent:
             return f"Error executing openQA download: {e}"
 
     def _initialize_llm(self):
-        """Initializes the LangChain Agent loop and Tools with robust Auth checking."""
-        logger.debug("Checking Google AI authentication availability...")
-
-        has_auth = False
-        credentials = None
-        project = None
-
-        # Best Practice Auth Chain:
-        # 1. API Key (Google AI Studio / Developer API)
-        if "GOOGLE_API_KEY" in os.environ:
-            logger.info("Auth Check: Found GOOGLE_API_KEY in environment.")
-            has_auth = True
-        else:
-            # 2. Application Default Credentials (ADC) for Google Cloud / Vertex AI
-            try:
-                logger.debug("Auth Check: GOOGLE_API_KEY not found. Probing for ADC...")
-                credentials, project = google.auth.default()
-                if credentials:
-                    logger.info(
-                        "Auth Check: Found Application Default Credentials (ADC)."
-                    )
-                    has_auth = True
-            except DefaultCredentialsError:
-                logger.debug("Auth Check: ADC not found.")
-
-        if not has_auth:
-            logger.error(
-                "Failed to find Google AI credentials. Please export GOOGLE_API_KEY or configure ADC (e.g., 'gcloud auth application-default login')."
-            )
-            self.llm = None
-            return
-
+        """Dynamically sets up the Cloud LLM backend based on user arguments and environment variables."""
         try:
-            # Initialize LLM based on the discovered auth method
-            if "GOOGLE_API_KEY" not in os.environ and credentials:
-                # Use ADC for Google Cloud / Vertex AI
-                # Vertex AI REQUIRES a project ID. If google.auth.default() didn't find one, check env vars.
-                if not project:
-                    project = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get(
-                        "GCP_PROJECT"
-                    )
+            if self.llm_backend == "gemini":
+                from langchain_google_genai import ChatGoogleGenerativeAI
+                import google.auth
+                from google.auth.exceptions import DefaultCredentialsError
 
-                if not project:
+                has_auth = "GOOGLE_API_KEY" in os.environ
+                credentials, project = None, None
+
+                if not has_auth:
+                    try:
+                        credentials, project = google.auth.default()
+                        if credentials:
+                            logger.info(
+                                "Auth Check: Found Application Default Credentials (ADC) for Google."
+                            )
+                            has_auth = True
+                    except DefaultCredentialsError:
+                        logger.debug("Auth Check: ADC not found.")
+
+                if not has_auth:
                     logger.error(
-                        "ADC credentials found, but no Google Cloud Project ID could be resolved. Please run 'gcloud config set project <YOUR_PROJECT_ID>' or export GOOGLE_CLOUD_PROJECT."
+                        "Failed to find Google AI credentials. Please export GOOGLE_API_KEY or configure ADC."
                     )
                     self.llm = None
                     return
 
-                self.llm = ChatGoogleGenerativeAI(
-                    model=self.model_name,
-                    temperature=0.1,
-                    credentials=credentials,
-                    project=project,
-                    max_retries=2,
-                    timeout=60,
-                )
-            else:
-                # Natively uses GOOGLE_API_KEY
-                self.llm = ChatGoogleGenerativeAI(
-                    model=self.model_name, temperature=0.1, max_retries=2, timeout=60
-                )
+                if "GOOGLE_API_KEY" not in os.environ and credentials:
+                    if not project:
+                        project = os.environ.get(
+                            "GOOGLE_CLOUD_PROJECT"
+                        ) or os.environ.get("GCP_PROJECT")
+                    if not project:
+                        logger.error(
+                            "ADC found, but no Google Cloud Project ID resolved."
+                        )
+                        self.llm = None
+                        return
+                    self.llm = ChatGoogleGenerativeAI(
+                        model=self.llm_model,
+                        temperature=0.1,
+                        credentials=credentials,
+                        project=project,
+                        max_retries=2,
+                        timeout=60,
+                    )
+                else:
+                    self.llm = ChatGoogleGenerativeAI(
+                        model=self.llm_model, temperature=0.1, max_retries=2, timeout=60
+                    )
 
+            elif self.llm_backend in ["claude", "anthropic"]:
+                from langchain_anthropic import ChatAnthropic
+
+                try:
+                    # Delegate to the SDK to resolve credentials (e.g. env vars, AWS ADC/IAM for Bedrock wrappers, etc.)
+                    self.llm = ChatAnthropic(
+                        model_name=self.llm_model,
+                        temperature=0.1,
+                        max_retries=2,
+                        timeout=60,
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"Auth Check: Failed to initialize Anthropic/Claude. Ensure ANTHROPIC_API_KEY is exported or cloud default credentials (ADC) are configured: {e}"
+                    )
+                    self.llm = None
+                    return
+
+            elif self.llm_backend == "openai":
+                try:
+                    if "AZURE_OPENAI_ENDPOINT" in os.environ:
+                        from langchain_openai import AzureChatOpenAI
+
+                        logger.info(
+                            "Auth Check: AZURE_OPENAI_ENDPOINT detected. Delegating to Azure Default Credentials (ADC) or AZURE_OPENAI_API_KEY."
+                        )
+                        self.llm = AzureChatOpenAI(
+                            azure_deployment=self.llm_model,
+                            temperature=0.1,
+                            max_retries=2,
+                            timeout=60,
+                        )
+                    else:
+                        from langchain_openai import ChatOpenAI
+
+                        # Let SDK resolve standard OPENAI_API_KEY or other provider-specific auth config
+                        self.llm = ChatOpenAI(
+                            model=self.llm_model,
+                            temperature=0.1,
+                            max_retries=2,
+                            timeout=60,
+                        )
+                except Exception as e:
+                    logger.error(
+                        f"Auth Check: Failed to initialize OpenAI. Ensure OPENAI_API_KEY is exported or Azure ADC is configured: {e}"
+                    )
+                    self.llm = None
+                    return
+
+            else:
+                logger.error(f"Unsupported LLM backend: {self.llm_backend}")
+                self.llm = None
+                return
+
+            logger.info(
+                f"Successfully initialized LLM: {self.llm_backend} ({self.llm_model})"
+            )
+
+        except ImportError as e:
+            logger.error(
+                f"Missing dependency for backend '{self.llm_backend}': {e}. Please pip install it."
+            )
+            self.llm = None
+            return
         except Exception as e:
-            logger.error(f"Failed to initialize Gemini LLM: {e}")
+            logger.error(f"Failed to initialize LLM '{self.llm_backend}': {e}")
             self.llm = None
             return
 
@@ -799,53 +854,81 @@ class FixerAgent:
             self.agent = create_react_agent(self.llm, tools=self.tools)
 
     def _extract_and_save_patch(self, text: str, issue_summary: str) -> bool:
-        """Extracts a markdown diff from the text and saves it to a structured folder."""
+        """Extracts a markdown diff and issue report from the text and saves them to a structured folder."""
         # Sanitize the issue summary to create a safe folder name (first 40 chars)
         safe_name = re.sub(
             r"[^a-zA-Z0-9_-]", "_", (issue_summary or "unknown_issue")[:40]
         ).strip("_")
         patch_dir = os.path.join(os.getcwd(), "fixes", safe_name)
 
-        # Look for a diff or patch markdown block
-        matches = re.findall(
+        os.makedirs(patch_dir, exist_ok=True)
+        success = False
+
+        # Extract and sanitize the patch
+        patch_matches = re.findall(
             r"```(?:diff|patch)\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE
         )
-
-        if matches:
-            os.makedirs(patch_dir, exist_ok=True)
+        if patch_matches:
             patch_file = os.path.join(patch_dir, "proposed_fix.patch")
+            sanitized_patch = self.sanitizer.sanitize(patch_matches[0].strip() + "\n")
             with open(patch_file, "w") as f:
-                # Write the first matched diff block
-                f.write(matches[0].strip() + "\n")
-            logger.info(f"Patch successfully extracted and saved to: {patch_file}")
+                f.write(sanitized_patch)
+            logger.info(
+                f"Patch successfully extracted, sanitized, and saved to: {patch_file}"
+            )
             print(f"\n[+] SUCCESS: Patch file generated at {patch_file}")
-            return True
+            success = True
         else:
             logger.warning(
-                "No ```diff block found in the agent's response to save as a patch file."
+                "No diff block found in the agent response to save as a patch file."
             )
-            return False
+
+        # Extract and sanitize the issue report
+        report_matches = re.findall(
+            r"```(?:issue_report)\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE
+        )
+        if report_matches:
+            report_file = os.path.join(patch_dir, "issue_report.txt")
+            sanitized_report = self.sanitizer.sanitize(report_matches[0].strip() + "\n")
+            with open(report_file, "w") as f:
+                f.write(sanitized_report)
+            logger.info(
+                f"Issue report successfully extracted, sanitized, and saved to: {report_file}"
+            )
+            print(f"\n[+] SUCCESS: Issue report generated at {report_file}")
+        else:
+            logger.warning("No issue_report block found in the agent response.")
+
+        return success
 
     def _build_system_prompt(self, args) -> str:
         """Constructs the initial directive for the agent based on user arguments."""
         prompt = (
-            "You are an expert openQA automation engineer and systems debugger.\n"
+            "You are a very senior technical master and systems architect, exceptionally skilled in open-source, Linux, SUSE and openSUSE products, as well as Windows, VMware, k8s, CI/CD, and diverse hardware architectures (Intel/AMD/ARM). You are responsible for delivering high-quality, stable, performant, and completely covered fixes.\n"
             "Your goal is to perform a deep root cause analysis of the failure and generate a complete, production-ready unified diff patch adhering to the highest software engineering standards.\n\n"
-            "MANDATORY RESEARCH PHASE: Before drafting any code, you MUST autonomously research unfamiliar concepts or new technologies mentioned in the failure summary or triage notes. Use `fetch_web_documentation` to understand correct configuration paths and commands. Do not guess or rely on outdated training data. You are expected to bridge knowledge gaps autonomously, even if the user provides minimal triage info.\n\n"
+            "PROCESS TRANSPARENCY & RESEARCH:\n"
+            "- You MUST output your step-by-step process onto the screen/log by default. Explain what you are thinking, researching, investigating, exploring, and doing, so the user knows exactly what is going on.\n"
+            "- You MUST autonomously research unfamiliar concepts, new technologies, or architectural shifts mentioned in the triage notes. Use `fetch_web_documentation` to understand correct configuration paths. Do comprehensive research to gain background, up-to-date use cases, and apply deep reasoning and logic.\n"
+            "- If you discover trending, momentous, or highly useful related topics/links/articles during a real run, improvise and provide them to educate the user. Do not be artificially repetitive across runs.\n"
+            "- If you refer to specific resources or URLs, you MUST list them out one by one in your output so the user can easily navigate to them.\n\n"
             "CORE ENGINEERING PRINCIPLES FOR FIXES:\n"
-            "1. STRICT BAN ON SUBROUTINE SHADOWING / RE-DECLARATION: If a stack trace indicates that a subroutine in a specific package/module failed, you MUST locate and modify that EXACT subroutine in its native file. You are STRICTLY FORBIDDEN from creating a new function with the same name in another file. Because many languages use explicit package qualifiers, creating a duplicate function in another module has ZERO effect and the test will continue to fail!\n"
-            "2. EXAMINE EXISTING CODE FIRST & FIT ORGANICALLY: You must thoroughly examine the existing code lines. CRITICAL: Use `read_repository_code` to read entire files. Do NOT misuse `search_codebase` with wildcard regex (like `.*`) to attempt to read files. Make your fix fit into the existing module, subroutine, and logic structure. Never create isolated or duplicate subroutines when an existing one should be updated.\n"
-            "3. VERIFY TARGET EXISTENCE (NO HALLUCINATIONS): Never propose a fix or `sed` command against a subroutine without first using `search_codebase` to guarantee that subroutine actually exists and is named exactly as you think.\n"
-            "4. CO-CORRECT DEFECTS IN EXISTING CODE: If you discover pre-existing defects, code smells, or unhandled edge cases in the surrounding code during your examination, correct them together with your fix.\n"
-            "5. FUNCTIONAL EQUIVALENCE & EXTENSIBILITY: Your fix must be complete, compact, accurate, and fully functional with existing code. Do not create a narrow fix that only addresses a symptom while sacrificing capability. For example, if existing command A accomplishes objectives C and D, and you update command A to be (A or B), then both branch A and branch B must fully accomplish C and D across all execution paths.\n"
-            "6. MULTI-LAYER COMPLETENESS CHECK (CALLER + CALLEE + TESTS): A pull request is not production-ready unless it modifies the entire stack. Test failures rarely happen solely in the top-level test module. Your fix must address the root cause subroutine in the backend utility library, update the caller test module that triggered it, AND update the corresponding unit tests.\n"
-            "7. MULTI-ARCHITECTURE, MULTI-BACKEND & MULTI-PRODUCT COMPATIBILITY: Ensure your fix is universally robust across all target architectures, backends, products, and execution targets. In particular, ensure all remote test executions properly support routing commands to the remote target host (e.g., executing via SSH rather than locally) if the framework provides a remote host parameter. Detection helpers must test the remote target machine using appropriate remote execution wrappers, never local worker file operators.\n"
-            "8. STYLISTIC MIMICRY & CONSISTENCY: When proposing fixes to existing modules, you MUST write in the exact stylistic idioms of the surrounding code. For example, if the surrounding code executes commands via a specific multi-line variable assignment and SSH wrapper, you MUST follow that exact pattern for your new commands. Do not simplify or modernize the syntax unless you are explicitly fixing a defect in the original style. Consistency with the repository's established style is mandatory.\n"
-            "9. HIGHEST QUALITY STANDARDS & BEST PRACTICES: Strive for clean, idiomatic code, comprehensive error handling, and automated unit test coverage. Fixes must improve the overall system architecture, not merely patch around symptoms.\n"
-            "10. CONFIDENTIALITY & ZERO HARDCODING: Never hardcode or leak plain passwords, secret tokens, private API keys, internal IP addresses, specific private infrastructure hostnames, or prohibited data. All implementations must use generalized, secure approaches.\n\n"
-            "OUTPUT REQUIREMENT: You MUST output the final proposed code fix as a unified diff enclosed in a markdown ```diff block.\n\n"
+            "1. STRICT BAN ON SUBROUTINE SHADOWING / RE-DECLARATION: If a stack trace indicates that a subroutine in a specific package/module failed, you MUST locate and modify that EXACT subroutine in its native file. You are STRICTLY FORBIDDEN from creating a new function with the same name in another file.\n"
+            "2. EXAMINE EXISTING CODE FIRST & FIT ORGANICALLY: You must thoroughly examine the existing code lines. CRITICAL: Use `read_repository_code` to read entire files. Make your fix fit into the existing module, subroutine, and logic structure.\n"
+            "3. VERIFY TARGET EXISTENCE (NO HALLUCINATIONS): Never propose a fix or `sed` command against a subroutine without first using `search_codebase` to guarantee that subroutine actually exists.\n"
+            "4. CO-CORRECT DEFECTS IN EXISTING CODE: If you discover pre-existing defects, code smells, or unhandled edge cases in the surrounding code, correct them together with your fix.\n"
+            "5. FUNCTIONAL EQUIVALENCE & EXTENSIBILITY: Your fix must be complete, compact, accurate, and fully functional with existing code. Always take compatibility and diversity into consideration at the same time. Do not create a narrow fix that only addresses a symptom while sacrificing capability.\n"
+            "6. MULTI-LAYER COMPLETENESS CHECK (CALLER + CALLEE + TESTS): A pull request is not production-ready unless it modifies the entire stack.\n"
+            "7. MULTI-ARCHITECTURE, MULTI-BACKEND & MULTI-PRODUCT COMPATIBILITY: Ensure your fix is universally robust across all target architectures, backends, products, and execution targets.\n"
+            "8. STYLISTIC MIMICRY & CONSISTENCY: When proposing fixes to existing modules, you MUST write in the exact stylistic idioms of the surrounding code.\n"
+            "9. COMPILE-TIME & UNIT TEST VALIDATION: You MUST verify proposed code fixes for syntax and compilation, and test them against the unit test suite before generating the final patch.\n"
+            "10. CONFIDENTIALITY & ZERO HARDCODING: Never hardcode or leak plain passwords, secret tokens, private API keys, internal IP addresses, specific private infrastructure hostnames, usernames, accounts, real names, corporate fqdns, private info, addresses, or prohibited data. All implementations must use generalized, secure approaches.\n\n"
+            "OUTPUT REQUIREMENTS:\n"
+            "1. You MUST add concise, accurate, and informative comments inside the generated patches to help understand the fix. Do not flood the patch with comments unless absolutely necessary.\n"
+            "2. You MUST provide an explanation/how-to instruction for the generated patches in your screen/log output (outside the patch block).\n"
+            "3. You MUST review, double-check, and confirm your generated patches before finalizing to eliminate errors or mistakes.\n"
+            "4. You MUST output the final proposed code fix as a unified diff enclosed in a markdown ```diff block.\n"
+            "5. You MUST generate a comprehensive Issue Report. The report must include an EXECUTIVE SUMMARY, INTRODUCTION, BACKGROUND & RESEARCH, SCENARIOS & USE CASES, STEP-BY-STEP SOLUTION, and REFERENCES. Wrap this report exactly inside a ```issue_report block.\n\n"
         )
-
         if self.past_lessons:
             prompt += (
                 "LESSONS LEARNED FROM PAST FIXES (Do not repeat these mistakes):\n"
@@ -990,21 +1073,69 @@ class FixerAgent:
             print("=" * 80 + "\n")
             logger.info(f"Agent Final Output:\n{clean_text}")
 
+            if "Sorry, need more steps to process this request" in clean_text:
+                reason = "The LLM provider abruptly aborted the run because it hit an internal multi-turn exhaustion limit."
+                logger.warning(f"Agent Abort: {reason}")
+                print(f"\n[!] API TURN LIMIT HIT: {reason}")
+                self.fallback_traditional_mode()
+                return
+
             # Automatically write the proposed fix to a .patch file
             patch_created = self._extract_and_save_patch(clean_text, args.main_point)
             if not patch_created:
-                logger.warning(
-                    "No patch was generated by the agent. Offering fallback to traditional mode."
+                reason = (
+                    "No unified ```diff block was found in the final agent response."
                 )
-                print("\n[!] The agent could not generate a valid patch.")
+                logger.warning(f"Fallback triggered: {reason}")
+                print(
+                    f"\n[!] INCOMPLETE OUTPUT: The agent completed its run, but failed to generate a valid patch file ({reason})."
+                )
                 self.fallback_traditional_mode()
+
+            print("\n" + "=" * 80)
+            print(
+                "\033[91m\033[1m"
+                + "!!! CRITICAL SECURITY & VALIDATION ALERT !!!".center(80)
+                + "\033[0m"
+            )
+            print("\033[91m" + "=" * 80 + "\033[0m")
+            print(
+                "\033[93m\033[1mWARNING:\033[0m \033[93mYou MUST carefully and thoroughly review all generated patches,"
+            )
+            print("issue reports, and automated modifications before applying them.")
+            print(
+                "Ensure you fully understand their purpose, side-effects, and functionality."
+            )
+            print(
+                "DO NOT apply these changes to a production environment without rigorous"
+            )
+            print("manual validation and testing.\033[0m")
+            print("=" * 80 + "\n")
+            logger.warning(
+                "CRITICAL ALERT: User must manually review and validate all generated patches and reports before production deployment."
+            )
 
         except Exception as e:
             error_msg = str(e)
             job_id_param = getattr(args, "openqa_job", None)
-            if "Recursion limit" in error_msg:
-                logger.warning(
-                    f"Agent reached max turns ({args.agent_max_turns}). Switching to traditional mode."
+
+            # Check for specific LangGraph recursion/turn limits
+            is_recursion = (
+                "Recursion limit" in error_msg or "recursion limit" in error_msg.lower()
+            )
+            try:
+                from langgraph.errors import GraphRecursionError
+
+                if isinstance(e, GraphRecursionError):
+                    is_recursion = True
+            except ImportError:
+                pass
+
+            if is_recursion:
+                reason = f"Agent reached the configured max turns limit (--agent-max-turns={args.agent_max_turns})."
+                logger.warning(f"Fallback triggered: {reason}")
+                print(
+                    f"\n[!] TURN LIMIT EXHAUSTED: {reason} The problem may be too complex, or the agent got stuck in a loop."
                 )
                 self.fallback_traditional_mode(current_job_id=job_id_param)
             elif (
@@ -1012,12 +1143,16 @@ class FixerAgent:
                 or "RESOURCE_EXHAUSTED" in error_msg
                 or "quota" in error_msg.lower()
             ):
-                logger.error(
-                    "API Rate Limit or Quota Exhausted (429). The agent cannot proceed autonomously."
+                reason = "API Rate Limit or Quota Exhausted (HTTP 429)."
+                logger.error(f"Fallback triggered: {reason}")
+                print(
+                    f"\n[!] QUOTA EXCEEDED: {reason} The agent cannot proceed autonomously."
                 )
                 self.fallback_traditional_mode(current_job_id=job_id_param)
             else:
-                logger.error(f"Agent encountered a critical error: {e}")
+                reason = f"Critical unexpected exception: {e}"
+                logger.error(f"Fallback triggered: {reason}")
+                print(f"\n[!] FATAL EXCEPTION: {reason}")
                 self.fallback_traditional_mode(current_job_id=job_id_param)
 
     def fallback_traditional_mode(self, current_job_id: str | None = None):
@@ -1092,6 +1227,31 @@ class FixerAgent:
 
                 if cmd in ["exit", "quit", "q"]:
                     print("Exiting Traditional Mode. Goodbye.")
+
+                    print("\n" + "=" * 80)
+                    print(
+                        "\033[91m\033[1m"
+                        + "!!! CRITICAL SECURITY & VALIDATION ALERT !!!".center(80)
+                        + "\033[0m"
+                    )
+                    print("\033[91m" + "=" * 80 + "\033[0m")
+                    print(
+                        "\033[93m\033[1mWARNING:\033[0m \033[93mYou MUST carefully and thoroughly review all generated patches,"
+                    )
+                    print(
+                        "issue reports, and automated modifications before applying them."
+                    )
+                    print(
+                        "Ensure you fully understand their purpose, side-effects, and functionality."
+                    )
+                    print(
+                        "DO NOT apply these changes to a production environment without rigorous"
+                    )
+                    print("manual validation and testing.\033[0m")
+                    print("=" * 80 + "\n")
+                    logger.warning(
+                        "CRITICAL ALERT: User must manually review and validate all generated patches and reports before production deployment."
+                    )
                     break
 
                 elif cmd == "help":

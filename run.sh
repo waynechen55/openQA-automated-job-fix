@@ -69,6 +69,14 @@ fi
 
 echo "Checking Python virtual environment..."
 
+# Verify the venv is functional (prevents issues if .venv was copied from another machine)
+if [ -d "$VENV_DIR" ]; then
+    if [ ! -x "$VENV_DIR/bin/python3" ] || ! "$VENV_DIR/bin/python3" -c "pass" >/dev/null 2>&1; then
+        echo "Virtual environment at $VENV_DIR appears broken (likely copied from another machine). Recreating..."
+        rm -rf "$VENV_DIR"
+    fi
+fi
+
 if [ ! -d "$VENV_DIR" ]; then
     echo "Virtual environment not found. Creating one at $VENV_DIR..."
     python3 -m venv "$VENV_DIR"
