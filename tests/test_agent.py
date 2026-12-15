@@ -1,5 +1,7 @@
-import pytest
+import os
 from unittest.mock import patch, MagicMock
+
+import pytest
 from openqa_fixer.agent import FixerAgent
 from openqa_fixer.sanitizer import DataSanitizer
 
@@ -46,3 +48,17 @@ def test_resolve_repo_dir_handles_empty_clone(mock_agent, tmp_path):
         mock_rmtree.assert_called_once()
         # Verify it attempted to clone again
         mock_run.assert_called_once()
+
+
+def test_llm_initialization_failure_is_handled():
+    agent = FixerAgent.__new__(FixerAgent)
+    agent.llm_backend = "gemini"
+    agent.llm_model = "test-model"
+
+    with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}), patch(
+        "langchain_google_genai.ChatGoogleGenerativeAI",
+        side_effect=RuntimeError("initialization failed"),
+    ):
+        agent._initialize_llm()
+
+    assert agent.llm is None

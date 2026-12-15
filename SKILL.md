@@ -13,7 +13,8 @@ When modifying the Python scripts (`agent.py`, `sanitizer.py`, `openqa_fetcher.p
 Specifically:
 - **No Hallucinated Tools:** Ensure all LangChain tools use the `@tool` decorator with strict Python typing and docstrings.
 - **Robust Exception Handling:** Never rely on default API backoffs. Implement duck-typing (string matching) for opaque SDK exceptions.
-- **Fail-Secure Security:** Ensure any new data pipelines route through `sanitizer.py`.
+- **Fail-Secure Security & Zero Leakage:** Ensure any new data pipelines route through `sanitizer.py`. Final output artifacts (patches, reports) MUST be double-sanitized before writing to disk.
+- **Expert Persona:** Act as a senior technical master. Output step-by-step thinking to the terminal. Always generate comprehensive Issue Reports alongside code patches.
 
 ## 2. Running the Tool for the User
 If the user asks you to "run the openQA fixer" or "analyze this job":

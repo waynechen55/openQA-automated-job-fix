@@ -62,7 +62,8 @@ This is the heavily tested, production-grade command providing maximum privacy a
 ./run.sh \
   --issue-template /path/issue_template.txt \
   --insecure \
-  --model-name gemini-2.5-pro \
+  --llm-backend gemini \
+  --llm-model gemini-2.5-pro \
   --openqa-host openqa.example.com \
   --agent-max-turns 50 \
   --use-local-sanitizer \
@@ -98,7 +99,8 @@ This is the heavily tested, production-grade command providing maximum privacy a
 | `--issue-log` | Absolute path to a local log file (if not using openQA IDs). | `None` |
 | `--issue-pattern` | Error message string to grep for in local logs. | `None` |
 | **Agent Configuration** | | |
-| `--model-name` | Cloud LLM model to use. | `gemini-3.1-pro-preview` |
+| `--llm-backend` | Cloud LLM provider (`gemini`, `claude`, `anthropic`, or `openai`). | `gemini` |
+| `--llm-model` | Cloud LLM model to use. `--model-name` remains a legacy alias. | `gemini-3.1-pro-preview` |
 | `--agent-max-turns` | Max iterations the agent can run before dropping to Traditional Mode. | `25` |
 | `--mcp-config` | Path to JSON config defining MCP servers (like Claude Desktop). | `None` |
 | **OpenQA API Auth** | | |

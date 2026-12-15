@@ -186,10 +186,19 @@ def parse_args():
 
     # Model and Limits
     parser.add_argument(
+        "--llm-backend",
+        type=str,
+        default="gemini",
+        choices=["gemini", "claude", "openai", "anthropic"],
+        help="Cloud LLM backend to use (default: gemini).",
+    )
+    parser.add_argument(
+        "--llm-model",
         "--model-name",
+        dest="llm_model",
         type=str,
         default="gemini-3.1-pro-preview",
-        help="LLM model name to use.",
+        help="Cloud LLM model to use (default: gemini-3.1-pro-preview). --model-name is a legacy alias.",
     )
     parser.add_argument(
         "--agent-max-turns",
@@ -342,6 +351,43 @@ from openqa_fetcher import OpenQAFetcher
 from agent import FixerAgent
 
 
+def print_execution_banner(args, logger):
+    """Prints a highly visible, color-coded execution banner summarizing the run configuration."""
+    from colorama import Fore, Back, Style
+
+    banner = f"""
+{Fore.CYAN}{Style.BRIGHT}================================================================================{Style.RESET_ALL}
+{Fore.WHITE}{Back.BLUE}{Style.BRIGHT}                 🤖 AGENTIC openQA JOB FIXER - EXECUTION START                {Style.RESET_ALL}
+{Fore.CYAN}{Style.BRIGHT}================================================================================{Style.RESET_ALL}
+{Fore.YELLOW}{Style.BRIGHT}This autonomous agent will analyze the failure, clone repositories, and draft
+a production-ready code patch using the following configuration:{Style.RESET_ALL}
+
+{Fore.GREEN}{Style.BRIGHT}[ TARGET INFRASTRUCTURE ]{Style.RESET_ALL}
+{Fore.CYAN}openQA Host:{Style.RESET_ALL}      {args.openqa_host}
+{Fore.CYAN}openQA Job(s):{Style.RESET_ALL}    {args.openqa_job if args.openqa_job else 'N/A (Local Logs)'}
+{Fore.CYAN}SSL Verification:{Style.RESET_ALL} {'BYPASSED (--insecure)' if args.insecure else 'Enabled'}
+
+{Fore.GREEN}{Style.BRIGHT}[ LLM BACKEND ]{Style.RESET_ALL}
+{Fore.CYAN}Cloud Provider:{Style.RESET_ALL}   {args.llm_backend.upper()}
+{Fore.CYAN}Model Selected:{Style.RESET_ALL}   {args.llm_model}
+{Fore.CYAN}Max Agent Turns:{Style.RESET_ALL}  {args.agent_max_turns}
+
+{Fore.GREEN}{Style.BRIGHT}[ ZERO-TRUST DATA SANITIZATION ]{Style.RESET_ALL}
+{Fore.CYAN}Phase 1 (Regex):{Style.RESET_ALL}  ACTIVE (Redacting IPs, Emails, Passwords, FQDNs)
+{Fore.CYAN}Phase 2 (Yelp):{Style.RESET_ALL}   ACTIVE (detect-secrets high-entropy scrubbing)
+{Fore.CYAN}Phase 3 (LLM):{Style.RESET_ALL}    {'ACTIVE (' + str(args.local_sanitizer_backend).upper() + ' via ' + str(args.local_sanitizer_model) + ')' if args.use_local_sanitizer else 'DISABLED'}
+{Fore.CYAN}Custom Domains:{Style.RESET_ALL}   {args.internal_domains if args.internal_domains else 'None'}
+{Fore.CYAN}Output Redaction:{Style.RESET_ALL} ACTIVE (All patches double-sanitized before save)
+
+{Fore.GREEN}{Style.BRIGHT}[ INPUT CONTEXT ]{Style.RESET_ALL}
+{Fore.CYAN}Main Point:{Style.RESET_ALL}       {args.main_point[:80] + '...' if args.main_point and len(args.main_point) > 80 else args.main_point}
+{Fore.CYAN}Issue Template:{Style.RESET_ALL}   {args.issue_template if args.issue_template else 'Not Provided'}
+{Fore.CYAN}{Style.BRIGHT}================================================================================{Style.RESET_ALL}
+"""
+    print(banner)
+    logger.info("Execution Banner Printed.")
+
+
 def main():
     args = parse_args()
     logger = setup_logger(args.log_level, args.verbose)
@@ -350,6 +396,8 @@ def main():
 
     if not validate_args(args, logger):
         sys.exit(1)
+
+    print_execution_banner(args, logger)
 
     print(Fore.GREEN + "Initialization successful! Ready to begin analysis.")
 
@@ -373,7 +421,8 @@ def main():
     agent = FixerAgent(
         sanitizer=sanitizer,
         fetcher=fetcher,
-        model_name=args.model_name,
+        llm_backend=args.llm_backend,
+        llm_model=args.llm_model,
         mcp_config_path=args.mcp_config,
     )
     agent.run(args)

@@ -49,16 +49,30 @@ class DataSanitizer:
             (
                 "Credential/Token Assignment",
                 re.compile(
-                    r'(?i)(?:api_key|apikey|secret|token|password|passwd)(?:\s*=\s*|\s*:\s*|\s+)(["\'])[^\1]+\1'
+                    r'(?i)(?:api_key|apikey|secret|token|password|passwd|pwd)(?:\s*=\s*|\s*:\s*|\s+)(["\'])[^\1]+\1'
                 ),
                 "[BASIC_SECRET_REDACTED]",
             ),
             (
                 "Credential/Token Value",
                 re.compile(
-                    r"(?i)(?:api_key|apikey|secret|token|password|passwd)(?:\s*=\s*|\s*:\s*|\s+)([A-Za-z0-9_.-]{10,})"
+                    r"(?i)(?:api_key|apikey|secret|token|password|passwd|pwd)(?:\s*=\s*|\s*:\s*|\s+)([A-Za-z0-9_.-]{10,})"
                 ),
                 "[BASIC_SECRET_REDACTED]",
+            ),
+            (
+                "Username/Account",
+                re.compile(
+                    r'(?i)(?:username|user|account|login)(?:\s*=\s*|\s*:\s*|\s+)(["\']?)[A-Za-z0-9_.-]+\1'
+                ),
+                "[USERNAME_REDACTED]",
+            ),
+            (
+                "FQDN/Host",
+                re.compile(
+                    r'(?i)(?:host|hostname|server|domain)(?:\s*=\s*|\s*:\s*|\s+)(["\']?)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\1'
+                ),
+                "[FQDN_REDACTED]",
             ),
         ]
 

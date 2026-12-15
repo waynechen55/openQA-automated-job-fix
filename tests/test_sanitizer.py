@@ -26,6 +26,20 @@ def test_regex_internal_domain_redaction():
     assert "company.com" not in sanitized
 
 
+def test_regex_username_and_fqdn_redaction():
+    sanitizer = DataSanitizer()
+    text = "username='qa-user' host=worker.example.com"
+
+    sanitized, redactions = sanitizer._phase1_regex_scrub(text)
+
+    assert "[USERNAME_REDACTED]" in sanitized
+    assert "[FQDN_REDACTED]" in sanitized
+    assert "qa-user" not in sanitized
+    assert "worker.example.com" not in sanitized
+    assert redactions["Username/Account"] == 1
+    assert redactions["FQDN/Host"] == 1
+
+
 def test_full_sanitize_pipeline():
     sanitizer = DataSanitizer()
     text = "My email is admin@example.com and IP is 192.168.1.100"
