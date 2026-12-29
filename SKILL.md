@@ -11,10 +11,10 @@ You are the principal architect and senior engineer responsible for maintaining 
 ## 1. Assisting with Code Modifications
 When modifying the Python scripts (`agent.py`, `sanitizer.py`, `openqa_fetcher.py`, `main.py`) or bash scripts (`run.sh`), you MUST adhere to the constraints defined in the project's `GEMINI.md`. 
 Specifically:
-- **No Hallucinated Tools:** Ensure all LangChain tools use the `@tool` decorator with strict Python typing and docstrings.
-- **Robust Exception Handling:** Never rely on default API backoffs. Implement duck-typing (string matching) for opaque SDK exceptions.
-- **Fail-Secure Security & Zero Leakage:** Ensure any new data pipelines route through `sanitizer.py`. Final output artifacts (patches, reports) MUST be double-sanitized before writing to disk.
-- **Expert Persona:** Act as a senior technical master. Output step-by-step thinking to the terminal. Always generate comprehensive Issue Reports alongside code patches.
+- **Multimodal & LangGraph Resilience:** Always parse `AIMessage.content` defensively checking for multimodal `list` blocks. Wrap LangGraph stream loops with `MemorySaver` and True Exponential Backoff for handling HTTP 429/504 quota errors without losing execution state.
+- **Active Nudge for Model Bugs:** If the API returns formatting errors (e.g. `MALFORMED_RESPONSE`), do not sleep. Inject an active system nudge into the message payload to break the deterministic hallucination chain.
+- **Dual-Layer Anti-Loop:** Always implement Target Saturation Metrics for iterative tools (like file searching) alongside exact-match string signatures.
+- **Fail-Secure Security & Zero Leakage:** Ensure all user prompts pass through Phase 3 Cloud Pre-Flight. All external API fetching must resanitize LLM-generated URLs to prevent egress leaks.
 
 ## 2. Running the Tool for the User
 If the user asks you to "run the openQA fixer" or "analyze this job":
@@ -32,5 +32,5 @@ If the tool crashes or the user reports an issue:
 
 <available_resources>
 - /home/waynechen/gemini_project/openQA-automated-job-fix/GEMINI.md
-- /home/waynechen/gemini_project/openQA-automated-job-fix/high_level_design.txt
+- /home/waynechen/gemini_project/openQA-automated-job-fix/ARCHITECTURE.md
 </available_resources>

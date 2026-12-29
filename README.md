@@ -16,13 +16,19 @@ Debugging enterprise-grade openQA failures is notoriously difficult—it often r
 Because the agent processes internal corporate logs and user triage notes, security is our primary mandate. **No raw data ever reaches the cloud unscrubbed.** Every CLI argument, API response, and file read passes through a strict [Fail-Secure](SECURITY.md) pipeline:
 1. **Static Regex:** Instantly strips IPs, emails, and dynamically configured internal domains (`--internal-domains`).
 2. **Heuristic Engine:** Utilizes Yelp's `detect-secrets` to eliminate high-entropy hashes, passwords, and API keys.
-3. **Local AI Contextual Scrubbing (Phase 3):** Routes logs through a local, on-device LLM (e.g., Ollama) acting as a Generative Entity Extractor to redact contextual secrets without rewriting text. Features *Semantic Density Filtering* to prevent CPU thermal throttling on massive logs, and *Deterministic JSON Schema* caps to prevent LLM hallucinations.
+3. **Phase 2.5 Heuristic Guardrails:** Instantly blocks Base64 payload smuggling and exact-match jailbreak prompt injections.
+4. **The Semantic Fork (Phase 3):**
+   - **Local AI Scrubbing:** If enabled, routes all files and logs through a local, on-device LLM (e.g., Ollama) acting as a Generative Entity Extractor to redact contextual secrets.
+   - **Cloud Pre-Flight Sandbox:** If local AI is disabled, dynamically extracts human conversational inputs and isolates them in a cloud sandbox to neutralize semantic prompt injections before agent execution.
+5. **Egress Prevention:** All outbound tool requests (web fetching, MCP integrations) actively resanitize LLM-generated arguments to prevent data exfiltration.
 
 ### 🧠 Autonomous, Grounded Code Generation
 The LLM does not hallucinate patches. The agent utilizes a **Unified Toolbox** to operate exactly like a human:
 - 🔍 **Safe Codebase Caching:** Shallow-clones GitHub repositories using `fcntl` filesystem locks and 300s timeouts, avoiding race conditions and IO stalls. Auto-corrects hallucinated GitHub web URLs to proper clone endpoints.
 - 📖 **WAF-Bypassing Web Fetching:** Spoofs User-Agents and utilizes `curl` fallback paths to bypass JA3 TLS fingerprinting on strict wikis (e.g. MediaWiki, Cloudflare).
 - 🧪 **Validation Loop:** Checks syntax (`perl -cw`) and runs unit tests (`prove`) against its own drafted code before presenting the final `.patch` file.
+- 🔄 **Auto-Resume Checkpointing:** The agent is impervious to HTTP 429 and HTTP 504 limits. Using True Exponential Backoff and memory checkpointing, the agent intelligently sleeps and automatically resumes exactly where it left off without losing context.
+- 🛑 **Dual-Layered Anti-Loop Guardrails:** Features strict state saturation tracking, preventing agents from getting stuck repeating searches across the same target file.
 
 ### 💻 Dual-Mode Parity (Interactive Fallback)
 If the AI hits an API quota, lacks permissions, or gets confused, it **gracefully degrades into Traditional Mode**—a fully-featured interactive diagnostic shell. You get the exact same toolset the AI uses: `search`, `blame`, `syntax`, `test`, `grep`, `vars`, and `view`.

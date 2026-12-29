@@ -203,7 +203,7 @@ def parse_args():
     parser.add_argument(
         "--agent-max-turns",
         type=int,
-        default=25,
+        default=100,
         help="Maximum number of turns/iterations for the agent.",
     )
     parser.add_argument(
@@ -375,7 +375,7 @@ a production-ready code patch using the following configuration:{Style.RESET_ALL
 {Fore.GREEN}{Style.BRIGHT}[ ZERO-TRUST DATA SANITIZATION ]{Style.RESET_ALL}
 {Fore.CYAN}Phase 1 (Regex):{Style.RESET_ALL}  ACTIVE (Redacting IPs, Emails, Passwords, FQDNs)
 {Fore.CYAN}Phase 2 (Yelp):{Style.RESET_ALL}   ACTIVE (detect-secrets high-entropy scrubbing)
-{Fore.CYAN}Phase 3 (LLM):{Style.RESET_ALL}    {'ACTIVE (' + str(args.local_sanitizer_backend).upper() + ' via ' + str(args.local_sanitizer_model) + ')' if args.use_local_sanitizer else 'DISABLED'}
+{Fore.CYAN}Phase 3 (LLM):{Style.RESET_ALL}    {'LOCAL ACTIVE (' + str(args.local_sanitizer_backend).upper() + ')' if args.use_local_sanitizer else 'CLOUD FALLBACK ACTIVE (Sandbox Pre-Flight)'}
 {Fore.CYAN}Custom Domains:{Style.RESET_ALL}   {args.internal_domains if args.internal_domains else 'None'}
 {Fore.CYAN}Output Redaction:{Style.RESET_ALL} ACTIVE (All patches double-sanitized before save)
 
