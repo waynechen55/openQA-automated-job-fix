@@ -8,7 +8,7 @@ from openqa_fixer.agent import _get_mcp_tool_input_schema
 
 def test_get_mcp_tool_input_schema_supports_mcp_v2():
     schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-    mcp_tool = Tool(name="example", input_schema=schema)
+    mcp_tool = Tool(name="example", inputSchema=schema)
 
     assert _get_mcp_tool_input_schema(mcp_tool) == schema
 

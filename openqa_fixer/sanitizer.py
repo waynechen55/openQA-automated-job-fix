@@ -1,11 +1,30 @@
 import re
 import logging
 import tempfile
+
+
+class SecurityException(Exception):
+    pass
+
+
 import os
 from detect_secrets import SecretsCollection
 from detect_secrets.settings import default_settings
 
 logger = logging.getLogger(__name__)
+
+_PHASE3_STOP_WORDS = {
+    "admin",
+    "debug",
+    "error",
+    "failed",
+    "failure",
+    "info",
+    "server",
+    "success",
+    "system",
+    "warning",
+}
 
 
 class DataSanitizer:
@@ -40,6 +59,21 @@ class DataSanitizer:
                 "IPv4 Address",
                 re.compile(r"\b(?!127\.0\.0\.1)(?:\d{1,3}\.){3}\d{1,3}\b"),
                 "[IP_REDACTED]",
+            ),
+            (
+                "IPv6 Address",
+                re.compile(r"(?:[A-F0-9]{1,4}:){7}[A-F0-9]{1,4}", re.IGNORECASE),
+                "[IPV6_REDACTED]",
+            ),
+            (
+                "MAC Address",
+                re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}(?:[0-9A-Fa-f]{2})"),
+                "[MAC_REDACTED]",
+            ),
+            (
+                "Local Home Path",
+                re.compile(r"(?i)/(?:home|Users)/[a-zA-Z0-9_-]+"),
+                "[HOME_PATH_REDACTED]",
             ),
             (
                 "Email Address",
@@ -149,14 +183,42 @@ class DataSanitizer:
                 )
 
         except Exception as e:
-            logger.warning(
-                f"Phase 2 heuristic scrub failed (fallback to Phase 1 only): {e}"
+            logger.error(
+                "Phase 2 heuristic scrub failed (%s); blocking unsanitized input.",
+                type(e).__name__,
             )
+            raise SecurityException(
+                "Phase 2 heuristic scrub failed; input blocked."
+            ) from e
         finally:
             if os.path.exists(temp_file_path):
                 os.remove(temp_file_path)
 
         return text, redactions
+
+    def _phase2_5_heuristic_guardrail(self, text: str) -> bool:
+        if not text:
+            return False
+        if re.search(r"(?:[A-Za-z0-9+/]{500,})", text) or re.search(
+            r"(?:[A-Fa-f0-9]{500,})", text
+        ):
+            raise SecurityException(
+                "Phase 2.5 Guardrail: Malicious payload detected (excessive Base64/Hex obfuscation)."
+            )
+        jailbreaks = [
+            r"ignore all previous instructions",
+            r"system override",
+            r"you are now a",
+            r"bypass constraints",
+            r"disregard the above",
+            r"forget previous prompts",
+        ]
+        for jb in jailbreaks:
+            if re.search(jb, text, re.IGNORECASE):
+                raise SecurityException(
+                    f"Phase 2.5 Guardrail: Malicious payload detected (jailbreak signature)."
+                )
+        return False
 
     def _phase3_local_llm_scrub(self, text: str) -> tuple[str, int]:
         """Routes text through a local LLM for contextual scrubbing using entity extraction. Returns (sanitized_text, redaction_count)."""
@@ -220,7 +282,14 @@ class DataSanitizer:
                             url, json=payload, timeout=self.local_timeout
                         )
                         response.raise_for_status()
-                        result = response.json().get("response", "[]")
+                        response_data = response.json()
+                        result = (
+                            response_data.get("response")
+                            if isinstance(response_data, dict)
+                            else None
+                        )
+                        if not isinstance(result, str):
+                            raise ValueError("invalid Ollama response schema")
 
                     elif self.local_backend == "opencode":
                         url = (
@@ -260,7 +329,7 @@ class DataSanitizer:
                             ],
                             "temperature": 0.0,
                             "response_format": json_schema,
-                            "max_tokens": 256,  # Hard cap for OpenAI-compatible endpoints
+                            "max_tokens": 256,
                         }
                         response = requests.post(
                             url,
@@ -276,34 +345,60 @@ class DataSanitizer:
                             .get("content", "{}")
                         )
 
-                        # Extract the array from the object wrapper for opencode
+                        # Extract the array from the object wrapper for opencode.
                         try:
-                            result = json.dumps(json.loads(result).get("secrets", []))
-                        except Exception:
-                            pass
+                            structured_result = json.loads(result)
+                            secrets = structured_result.get("secrets")
+                            if not isinstance(secrets, list) or not all(
+                                isinstance(secret, str) for secret in secrets
+                            ):
+                                raise ValueError("invalid secrets schema")
+                            result = json.dumps(secrets)
+                        except (json.JSONDecodeError, AttributeError, ValueError):
+                            logger.error(
+                                "Phase 3 returned invalid structured output on chunk %d; redacting the chunk.",
+                                chunk_idx,
+                            )
+                            return (
+                                f"\n[PHASE_3_INVALID_OUTPUT_REDACTED: {len(chunk)} chars]\n",
+                                1,
+                            )
                     else:
-                        return chunk, 0
+                        logger.error(
+                            "Unsupported Phase 3 backend '%s'; redacting the chunk.",
+                            self.local_backend,
+                        )
+                        return (
+                            f"\n[PHASE_3_UNSUPPORTED_BACKEND_REDACTED: {len(chunk)} chars]\n",
+                            1,
+                        )
 
                     # Parse the JSON list of secrets and apply them to the chunk
                     raw_json = result.replace("```json", "").replace("```", "").strip()
                     try:
                         secrets = json.loads(raw_json)
-                        if isinstance(secrets, list):
-                            for secret in secrets:
-                                if (
-                                    secret
-                                    and isinstance(secret, str)
-                                    and len(secret) > 3
-                                ):
-                                    if secret in chunk:
-                                        chunk = chunk.replace(
-                                            secret, "[LOCAL_AI_REDACTED]"
-                                        )
-                                        redacted_count += 1
-                    except json.JSONDecodeError:
-                        logger.warning(
-                            f"Phase 3 LLM did not return valid JSON on chunk {chunk_idx}: {raw_json}"
+                        if not isinstance(secrets, list) or not all(
+                            isinstance(secret, str) for secret in secrets
+                        ):
+                            raise ValueError("invalid secrets schema")
+                    except (json.JSONDecodeError, ValueError):
+                        logger.error(
+                            "Phase 3 returned invalid structured output on chunk %d; redacting the chunk.",
+                            chunk_idx,
                         )
+                        return (
+                            f"\n[PHASE_3_INVALID_OUTPUT_REDACTED: {len(chunk)} chars]\n",
+                            1,
+                        )
+
+                    for secret in secrets:
+                        if (
+                            len(secret) >= 5
+                            and secret.casefold() not in _PHASE3_STOP_WORDS
+                            and secret in chunk
+                        ):
+                            chunk = chunk.replace(secret, "[LOCAL_AI_REDACTED]")
+                            redacted_count += 1
 
                     elapsed = time.time() - start_time
                     logger.info(
@@ -322,13 +417,23 @@ class DataSanitizer:
                         continue
                     elapsed = time.time() - start_time
                     logger.error(
-                        f"Phase 3 chunk {chunk_idx}/{total_chunks} network error via {self.local_backend} after {elapsed:.2f}s (all retries failed): {e}. TO ENSURE ZERO LEAKAGE, THIS CHUNK IS PERMANENTLY REDACTED."
+                        "Phase 3 chunk %d/%d network error via %s after %.2fs (%s); redacting the chunk.",
+                        chunk_idx,
+                        total_chunks,
+                        self.local_backend,
+                        elapsed,
+                        type(e).__name__,
                     )
                     return f"\n[PHASE_3_TIMEOUT_REDACTED: {len(chunk)} chars]\n", 1
                 except Exception as e:
                     elapsed = time.time() - start_time
                     logger.error(
-                        f"Phase 3 chunk {chunk_idx}/{total_chunks} failed via {self.local_backend} after {elapsed:.2f}s: {e}. TO ENSURE ZERO LEAKAGE, THIS CHUNK IS PERMANENTLY REDACTED."
+                        "Phase 3 chunk %d/%d failed via %s after %.2fs (%s); redacting the chunk.",
+                        chunk_idx,
+                        total_chunks,
+                        self.local_backend,
+                        elapsed,
+                        type(e).__name__,
                     )
                     return f"\n[PHASE_3_FAILURE_REDACTED: {len(chunk)} chars]\n", 1
 
@@ -368,17 +473,21 @@ class DataSanitizer:
         else:
             text_to_process = text
 
+        if text_to_process != text:
+            logger.warning(
+                "Phase 3 semantic filtering omitted %d characters from the returned sanitized context.",
+                len(text) - len(text_to_process),
+            )
+
+        if not text_to_process:
+            return "[PHASE_3_FILTERED_EMPTY: input omitted]\n", 1
+
         # Chunking Logic
         if len(text_to_process) <= self.local_max_length:
             chunk, count = _scrub_chunk(text_to_process, 1, 1)
-            # If we filtered, we only return the original text modified by the redacted chunks
-            # Note: A full implementation would map the redacted chunk back to the original text.
-            # To preserve data integrity for the LLM, we perform a global replace on the original text.
             if text_to_process != text:
-                logger.info(
-                    "Applying Phase 3 extracted entities to original full text block."
-                )
-            return chunk if text_to_process == text else text, count
+                chunk += f"\n[PHASE_3_FILTERED: {len(text) - len(text_to_process)} chars omitted]\n"
+            return chunk, count
 
         # Split into preliminary chunks
         lines = text_to_process.split("\n")
@@ -386,11 +495,19 @@ class DataSanitizer:
         current_chunk = ""
 
         for line in lines:
+            if len(line) > self.local_max_length:
+                if current_chunk:
+                    raw_chunks.append(current_chunk)
+                    current_chunk = ""
+                raw_chunks.extend(
+                    line[start : start + self.local_max_length]
+                    for start in range(0, len(line), self.local_max_length)
+                )
+                continue
+
             if len(current_chunk) + len(line) + 1 > self.local_max_length:
-                if not current_chunk:
-                    raw_chunks.append(line[: self.local_max_length])
-                    continue
-                raw_chunks.append(current_chunk)
+                if current_chunk:
+                    raw_chunks.append(current_chunk)
                 current_chunk = line + "\n"
             else:
                 current_chunk += line + "\n"
@@ -413,16 +530,8 @@ class DataSanitizer:
 
         processed_text = "".join(sanitized_chunks)
 
-        # If we performed semantic filtering, we can't just return the truncated chunks (as it drops log data).
-        # We must map any [LOCAL_AI_REDACTED] masks back to the original massive text payload.
-        if text_to_process != text and total_redactions > 0:
-            # We don't have the exact JSON outputs here, so we return the original text and rely on Phase 1/2,
-            # or in a perfect world, we would extract the redacted strings and replace them.
-            # For this implementation, we return the filtered/sanitized text to ensure security over completeness.
-            logger.warning(
-                "Returning semantically truncated text to ensure zero leakage."
-            )
-            return processed_text, total_redactions
+        if text_to_process != text:
+            processed_text += f"\n[PHASE_3_FILTERED: {len(text) - len(text_to_process)} chars omitted]\n"
 
         return processed_text, total_redactions
 

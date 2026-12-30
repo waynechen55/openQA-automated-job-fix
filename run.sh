@@ -58,9 +58,29 @@ install_system_deps() {
     esac
 }
 
-# Check if python3 and venv module are available
-if ! command -v python3 &> /dev/null || ! python3 -c "import venv" &> /dev/null; then
+# Discover a working Python binary (handles broken symlinks on some distros)
+PYTHON_CMD=""
+find_python() {
+    for py in python3 python3.13 python3.12 python3.11 python3.10 python; do
+        if command -v "$py" >/dev/null 2>&1 && "$py" -c "import venv" >/dev/null 2>&1; then
+            echo "$py"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PYTHON_CMD=$(find_python || true)
+
+if [ -z "$PYTHON_CMD" ]; then
     install_system_deps
+    # Re-evaluate after install
+    PYTHON_CMD=$(find_python || true)
+fi
+
+if [ -z "$PYTHON_CMD" ]; then
+    echo "Fatal error: Could not find a working Python 3 installation with venv support. Please fix your Python installation."
+    exit 1
 fi
 
 # ---------------------------------------------------------
@@ -78,8 +98,8 @@ if [ -d "$VENV_DIR" ]; then
 fi
 
 if [ ! -d "$VENV_DIR" ]; then
-    echo "Virtual environment not found. Creating one at $VENV_DIR..."
-    python3 -m venv "$VENV_DIR"
+    echo "Virtual environment not found. Creating one at $VENV_DIR using $PYTHON_CMD..."
+    "$PYTHON_CMD" -m venv "$VENV_DIR"
     echo "Virtual environment created."
 fi
 
