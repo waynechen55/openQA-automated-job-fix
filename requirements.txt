@@ -8,7 +8,7 @@ detect-secrets>=1.4.0
 requests>=2.31.0
 colorama>=0.4.6
 google-auth>=2.23.0
-mcp<2.4.0
+mcp<2.5.0
 
 # Development and Testing Dependencies
 pytest>=9.2.0
